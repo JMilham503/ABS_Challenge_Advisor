@@ -1,0 +1,371 @@
+---
+title: "ABS Challenge Project, Part 2: What Is a Challenge Worth? (RE288)"
+author: "Jacob Milham"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+# The big picture
+
+Not every ball or strike call matters equally. Flipping a 0-0 call with nobody on barely moves the needle. Flipping a 3-2 call with the bases loaded is the difference between a walk that forces in a run and a strikeout. To decide when a challenge is worth spending, I need a number for every situation: how many runs does this one call swing?
+
+Run expectancy answers that. It asks: from this exact situation, how many runs does the batting team score, on average, from now until the end of the inning?
+
+1. RE24 is the classic version. It splits situations into 24 base and out states: 8 ways the bases can be occupied (empty, runner on first, first and second, and so on) times 3 out counts (0, 1, 2).
+2. RE288 is Tom Tango's extension. It splits each of those 24 states by the 12 possible ball and strike counts (0-0 through 3-2), giving 24 × 12 = 288 cells.
+
+Once I have the matrix, the value of a call is the gap between two cells: the run expectancy if the pitch is a ball, minus the run expectancy if it is a strike. That gap, which I will call the run swing, is the prize every challenge is playing for.
+
+I build the matrix from the 2026 data myself instead of borrowing a published table. This is the first full season under ABS, and its run environment is the right baseline for valuing ABS decisions.
+
+The plan:
+
+1. Load the full event table from Part 1.
+2. Calculate the runs each team scored from every pitch to the end of its inning.
+3. Average those runs within each of the 288 cells.
+4. Stabilize the cells that have too few pitches to trust.
+5. Work out what happens after a ball and after a strike in every cell, including walks and strikeouts.
+6. Attach the run swing to every called pitch and every challenge.
+7. Use it: runs gained by challenges, and runs left on the table.
+
+# 1. Setup
+
+```{r packages}
+library(dplyr)
+library(tidyr)
+library(readr)
+
+proj_dir <- "."   # the repository root; open the .Rproj so this is the working directory
+out_dir  <- file.path(proj_dir, "data")
+
+all_events     <- readRDS(file.path(out_dir, "all_events_2026.rds"))
+called_pitches <- readRDS(file.path(out_dir, "called_pitches_2026.rds"))
+games          <- readRDS(file.path(out_dir, "games_2026.rds"))
+
+nrow(all_events)
+```
+
+I need a consistent way to label the 8 base states. I use a three character code, one character per base: the base number if occupied, an underscore if empty. So `___` is bases empty, `1__` is a runner on first, `1_3` is first and third, and `123` is bases loaded. Writing it as a small function means every table in this notebook uses exactly the same labels, which matters because I will join tables on them.
+
+```{r base-code}
+base_code <- function(on1, on2, on3) {
+  paste0(if_else(on1, "1", "_"), if_else(on2, "2", "_"), if_else(on3, "3", "_"))
+}
+```
+
+# 2. Runs to the end of the inning
+
+For every pitch, I need the answer to one question: how many more runs did the batting team score in this half inning, starting from this pitch?
+
+The recipe is a subtraction: the batting team's score when the half inning ended, minus its score when this pitch was thrown.
+
+1. The ending score is the batting team's highest score recorded anywhere in that half inning.
+2. The score before the pitch comes from the score at the start of the at bat, which Part 1 already rebuilt with `lag()`.
+
+That second piece is a small approximation. If a run scores on a wild pitch in the middle of an at bat, the remaining pitches of that at bat will still count that run as "still to come." It happens rarely enough that it barely moves the averages, but it belongs on the limitations slide.
+
+I also have to choose which half innings to include. Run expectancy assumes the inning plays out to three outs, and two kinds of innings break that:
+
+1. Walk off innings. The bottom of the 9th (or later) ends the moment the winning run scores, so the team never gets to finish the inning.
+2. Extra innings. Each one starts with a runner placed on second base, which changes the scoring environment.
+
+The standard practice, and what I do here, is to build the matrix from innings 1 through 8 only, and only from half innings that actually reached three outs. I can still apply the finished matrix to pitches in the 9th and later.
+
+```{r runs-to-end}
+half_innings <- all_events |>
+  group_by(game_pk, inning, half) |>
+  summarise(
+    end_home = max(ab_home_score_end, na.rm = TRUE),
+    end_away = max(ab_away_score_end, na.rm = TRUE),
+    max_outs = max(ab_outs_end, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+re_data <- all_events |>
+  filter(is_pitch, inning <= 8, balls <= 3, strikes <= 2, outs <= 2) |>
+  left_join(half_innings, by = c("game_pk", "inning", "half")) |>
+  filter(max_outs == 3) |>
+  mutate(
+    bat_score_before = if_else(half == "bottom", home_score, away_score),
+    bat_score_end    = if_else(half == "bottom", end_home, end_away),
+    runs_to_end      = bat_score_end - bat_score_before,
+    bases            = base_code(on_1b, on_2b, on_3b)
+  )
+
+# Sanity check: runs to end can never be negative, and double digit innings are rare
+summary(re_data$runs_to_end)
+```
+
+# 3. The raw matrix
+
+Now the matrix itself is just a grouped average. Every pitch falls into exactly one of the 288 cells (its base state, outs, balls, and strikes), and the cell's value is the average runs to end across all pitches thrown in that situation. I also keep `n`, the number of pitches in each cell, because an average is only as trustworthy as the sample behind it.
+
+```{r re288-raw}
+re288_raw <- re_data |>
+  group_by(bases, outs, balls, strikes) |>
+  summarise(n = n(), re_raw = mean(runs_to_end), .groups = "drop")
+
+nrow(re288_raw)   # should be 288
+```
+
+Before going further, check the 0-0 column against what I know. At 0-0, RE288 is just the classic RE24 table, since every plate appearance starts there. Recent seasons put bases empty with nobody out a bit under half a run, and bases loaded with nobody out a bit over two runs. If my numbers are wildly off those, something upstream is wrong.
+
+```{r re24-check}
+re288_raw |>
+  filter(balls == 0, strikes == 0) |>
+  select(bases, outs, re_raw) |>
+  pivot_wider(names_from = outs, values_from = re_raw, names_prefix = "outs_") |>
+  arrange(match(bases, c("___", "1__", "_2_", "__3", "12_", "1_3", "_23", "123")))
+```
+
+# 4. Stabilizing thin cells
+
+Some situations simply do not happen often. A 3-0 count with the bases loaded and two outs might show up only a few dozen times all season. An average of a few dozen innings bounces around a lot from pure luck, and a noisy cell means a noisy run swing.
+
+The fix is called shrinkage, and it is the same idea behind ridge regression in ISLR Chapter 6. I pull each cell's raw average toward a sensible "prior" estimate, and I pull harder when the cell has less data:
+
+smoothed = (n × raw + k × prior) / (n + k)
+
+Read it as a weighted average. A cell with 5,000 pitches is almost entirely its own raw value. A cell with 30 pitches leans heavily on the prior. The constant `k` sets how many pitches' worth of trust the prior gets. I use 300.
+
+How I chose 300 is worth knowing, because it is a judgment call I may be asked about. The first version used 100. When the interactive tool showed the results, two cells were plainly wrong: it claimed you needed 100% certainty to challenge at 2-0 with a runner on third, and 93% at 1-1 with runners on second and third, while every neighboring cell sat between 10% and 35%. Both came from noisy runner on third cells where a ball and a strike were nearly tied. I tested k at 100, 300, 600, and 1000. At 300, every non-terminal run swing became positive and run expectancy always fell with an added strike, while the well populated cells barely moved. Going higher kept smoothing cells that were already fine. So 300 is the smallest value that removes the nonsense. This is the same bias versus variance trade-off as choosing lambda in ridge regression: more shrinkage means less noise but more pull toward the prior.
+
+For the prior I use two pieces I can estimate very reliably:
+
+1. That base and out state's RE24 value (its 0-0 cell, which always has plenty of data because every plate appearance passes through it).
+2. The league wide effect of the count: on average across all states, how much does being at 3-1 instead of 0-0 add, or being at 0-2 subtract?
+
+Adding them gives a stable guess for every cell, which the cell's own data then refines.
+
+```{r shrinkage}
+k <- 300
+
+re24 <- re288_raw |>
+  filter(balls == 0, strikes == 0) |>
+  select(bases, outs, re24_raw = re_raw)
+
+count_effect <- re288_raw |>
+  left_join(re24, by = c("bases", "outs")) |>
+  group_by(balls, strikes) |>
+  summarise(count_adj = weighted.mean(re_raw - re24_raw, n), .groups = "drop")
+
+# Start from the full grid of 288 situations, so a situation that never
+# happened still gets a row (with n = 0 it simply takes the prior)
+all_states <- expand_grid(
+  bases   = c("___", "1__", "_2_", "__3", "12_", "1_3", "_23", "123"),
+  outs    = 0:2,
+  balls   = 0:3,
+  strikes = 0:2
+)
+
+re288 <- all_states |>
+  left_join(re288_raw, by = c("bases", "outs", "balls", "strikes")) |>
+  mutate(n = coalesce(n, 0L)) |>
+  left_join(re24, by = c("bases", "outs")) |>
+  left_join(count_effect, by = c("balls", "strikes")) |>
+  mutate(
+    prior = re24_raw + count_adj,
+    re    = (n * coalesce(re_raw, 0) + k * prior) / (n + k)
+  )
+
+nrow(re288)          # always 288
+sum(re288$n == 0)    # situations that never happened (expect 0 for a full season)
+
+# Which cells moved the most? These are the thin ones.
+re288 |>
+  mutate(change = re - re_raw) |>
+  arrange(desc(abs(change))) |>
+  select(bases, outs, balls, strikes, n, re_raw, re, change) |>
+  head(10)
+```
+
+# 5. What a ball or a strike does to the situation
+
+Now the core step. For every one of the 288 situations, I need two numbers: run expectancy if the pitch is called a ball, and run expectancy if it is called a strike. Most of the time that is just the neighboring cell, but the full counts need care.
+
+After a ball:
+
+1. If there were fewer than 3 balls, the count just moves: 1-1 becomes 2-1. Same bases, same outs.
+2. If there were 3 balls, it is a walk. The batter goes to first and every runner who is forced moves up one base. A runner on second only moves if first was also occupied, and a runner on third only scores if the bases were loaded. The next batter starts at 0-0, so the value is any forced run plus the RE24 of the new base state.
+
+After a strike:
+
+1. If there were fewer than 2 strikes, the count just moves: 1-1 becomes 1-2.
+2. If there were 2 strikes, it is a strikeout. The outs go up by one, the bases stay the same, and the next batter starts at 0-0. If that was the third out, the inning is over and run expectancy is zero.
+
+(I ignore rare twists like a dropped third strike. They would barely change anything.)
+
+The run swing is the ball value minus the strike value. It is always positive from the batting team's point of view, since a ball is always better for the hitter than a strike. It is also exactly what either side gains by winning a challenge: the offense gains those runs, or the defense prevents them.
+
+I compute all of this as lookups by joining small reference tables, which is much faster and less error prone than looping over situations.
+
+```{r transitions}
+re_cell   <- re288 |> select(bases, outs, balls, strikes, re)
+re24_cell <- re288 |> filter(balls == 0, strikes == 0) |> select(bases, outs, re24 = re)
+
+swing_table <- re_cell |>
+  mutate(
+    on1 = substr(bases, 1, 1) == "1",
+    on2 = substr(bases, 2, 2) == "2",
+    on3 = substr(bases, 3, 3) == "3",
+
+    is_walk = balls == 3,
+    is_k    = strikes == 2,
+
+    # where the runners end up after a walk
+    walk_bases = base_code(TRUE, on2 | on1, on3 | (on2 & on1)),
+    walk_runs  = as.integer(on1 & on2 & on3),
+
+    next_balls   = pmin(balls + 1, 3),
+    next_strikes = pmin(strikes + 1, 2),
+    k_outs       = outs + 1
+  ) |>
+  # run expectancy one ball later (non walk)
+  left_join(re_cell |> rename(re_ball_next = re),
+            by = c("bases", "outs", "next_balls" = "balls", "strikes")) |>
+  # run expectancy after a walk
+  left_join(re24_cell |> rename(re_after_walk = re24),
+            by = c("walk_bases" = "bases", "outs")) |>
+  # run expectancy one strike later (non strikeout)
+  left_join(re_cell |> rename(re_strike_next = re),
+            by = c("bases", "outs", "balls", "next_strikes" = "strikes")) |>
+  # run expectancy after a strikeout (missing when that was the third out)
+  left_join(re24_cell |> rename(re_after_k = re24),
+            by = c("bases", "k_outs" = "outs")) |>
+  mutate(
+    value_ball   = if_else(is_walk, walk_runs + re_after_walk, re_ball_next),
+    value_strike = if_else(is_k, coalesce(re_after_k, 0), re_strike_next),
+    run_swing    = value_ball - value_strike
+  ) |>
+  select(bases, outs, balls, strikes, re, value_ball, value_strike, run_swing)
+
+summary(swing_table$run_swing)
+
+# Logically every run swing should be positive. A few tiny negatives in early
+# counts (like 0-0, where the true swing is under a tenth of a run) are noise.
+# Big negatives would mean a bug.
+swing_table |> filter(run_swing < 0) |> arrange(run_swing)
+```
+
+Here is the matrix in its most useful form for a front office: the run swing of a single call, by count, with the bases empty and nobody out, and then with the bases loaded and two outs. Watch how the two strike and three ball columns light up.
+
+```{r swing-by-count}
+swing_table |>
+  filter((bases == "___" & outs == 0) | (bases == "123" & outs == 2)) |>
+  mutate(situation = if_else(bases == "___", "Empty, 0 out", "Loaded, 2 out"),
+         count = paste0(balls, "-", strikes)) |>
+  select(situation, count, run_swing) |>
+  pivot_wider(names_from = situation, values_from = run_swing)
+```
+
+# 6. Attaching run value to every called pitch
+
+Now each called pitch from Part 1 gets the run swing for its exact situation. I join on the four state columns.
+
+Two columns come out of this:
+
+1. `run_swing`: what this call was worth, whether or not anyone challenged it.
+2. `challenge_runs`: for challenged pitches, the runs the challenging team actually gained. A won challenge earns the full run swing. A lost challenge earns zero on the field. (Its real cost, losing a future challenge, is something I model in Part 3.)
+
+```{r attach}
+called_rv <- called_pitches |>
+  mutate(bases = base_code(on_1b, on_2b, on_3b)) |>
+  left_join(swing_table |> select(bases, outs, balls, strikes, run_swing),
+            by = c("bases", "outs", "balls", "strikes")) |>
+  mutate(challenge_runs = if_else(challenged, if_else(overturned, run_swing, 0), NA_real_))
+
+# Every called pitch should have found its cell
+sum(is.na(called_rv$run_swing))
+
+# The full season has 3 pitches recorded at a 3 strike count, which cannot exist
+# before a pitch. They are feed glitches with no matching cell, so I drop them.
+called_rv |> filter(is.na(run_swing)) |> count(balls, strikes)
+called_rv <- called_rv |> filter(!is.na(run_swing))
+```
+
+# 7. Putting it to work
+
+## Are teams already saving challenges for big moments?
+
+If players understood run value, the run swing of challenged pitches should be clearly higher than the run swing of a typical called pitch. Compare the averages.
+
+```{r big-moments}
+called_rv |>
+  group_by(challenged) |>
+  summarise(pitches = n(), avg_run_swing = mean(run_swing))
+```
+
+## Runs gained by team
+
+Summing `challenge_runs` gives each team's total runs gained from winning challenges this season. This is a good place to check against Baseball Savant: the ABS leaderboard's Team Summary view can switch to run values. My totals will not match theirs to the decimal, because they use their own run value model, but the order of teams should look similar.
+
+```{r team-runs}
+team_names <- bind_rows(
+  games |> select(team_id = home_id, team = home_name),
+  games |> select(team_id = away_id, team = away_name)
+) |> distinct(team_id, .keep_all = TRUE)
+
+called_rv |>
+  filter(challenged) |>
+  mutate(team_id = if_else(challenger_side == "offense", bat_team_id, fld_team_id)) |>
+  group_by(team_id) |>
+  summarise(
+    challenges  = n(),
+    won         = sum(overturned),
+    runs_gained = sum(challenge_runs),
+    runs_per_challenge = runs_gained / challenges,
+    .groups = "drop"
+  ) |>
+  left_join(team_names, by = "team_id") |>
+  select(team, challenges, won, runs_gained, runs_per_challenge) |>
+  arrange(desc(runs_gained))
+```
+
+## Runs left on the table
+
+This is the flip side. Some wrong calls were never challenged, even when the team still had challenges in hand. From Part 1, pitches with `case_strength_in` above 1 inch were overturned nearly every time they were challenged, so these were close to free runs.
+
+The team that would have benefited depends on the original call. A wrongly called strike hurts the offense. A wrongly called ball hurts the defense. I only count pitches where that team still had a challenge left, since otherwise it had no choice.
+
+```{r left-on-table}
+missed <- called_rv |>
+  filter(!challenged, case_strength_in > 1) |>
+  mutate(
+    team_id   = if_else(original_call == "strike", bat_team_id, fld_team_id),
+    chal_left = if_else(original_call == "strike", bat_chal_left, fld_chal_left)
+  ) |>
+  filter(chal_left > 0)
+
+missed |>
+  summarise(missed_calls = n(), runs_left = sum(run_swing))
+
+missed |>
+  group_by(team_id) |>
+  summarise(missed_calls = n(), runs_left = sum(run_swing), .groups = "drop") |>
+  left_join(team_names, by = "team_id") |>
+  select(team, missed_calls, runs_left) |>
+  arrange(desc(runs_left))
+```
+
+A rough rule of thumb converts runs to wins at about 10 runs per win. I keep that in mind when presenting these totals to a front office audience.
+
+# 8. Save
+
+```{r save}
+saveRDS(swing_table, file.path(out_dir, "re288_swing_table_2026.rds"))
+write_csv(swing_table, file.path(out_dir, "re288_swing_table_2026.csv"))
+
+saveRDS(called_rv, file.path(out_dir, "called_pitches_rv_2026.rds"))
+```
+
+# What comes next
+
+Part 3 is the modeling. I will predict the probability that a challenge would succeed on any called pitch, then combine it with `run_swing` to get the expected value of challenging. The last piece is the cost of losing a challenge, which depends on the inning and how many challenges remain. With all three, I can say for any pitch whether the smart move was to challenge.

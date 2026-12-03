@@ -1,0 +1,633 @@
+---
+title: "ABS Challenge Project, Part 5: Presentation Visuals"
+author: "Jacob Milham"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 10, fig.height = 5.625, dpi = 110)
+```
+
+# The big picture
+
+This notebook draws every chart for the presentation and saves each one as a high resolution PNG, sized 16:9 so it drops straight onto a slide. All the analysis already happened in Parts 1 through 4. Here I only read the saved results and draw them.
+
+The charts follow the order of the story:
+
+1. Why context matters: what one call is worth.
+2. How the zone really works: ABS versus the rulebook, and umpires versus ABS.
+3. How players behave: where they challenge and where they win.
+4. The models: comparison, calibration, and what they learned.
+5. Who decides well: roles, teams, batters, catchers.
+6. The answer: how sure you need to be.
+7. Appendix: the invisible inch, and plate discipline.
+
+## Design rules used throughout
+
+Every chart follows the same rules, because consistency is what makes a deck look professional.
+
+1. Active titles. Each title states the finding ("Catchers win the most challenges"), not the topic ("Challenge success by role"). A front office reader should get the point from the title alone.
+2. One color system. Series colors come from my palette, in a fixed order: green (#00917A), red (#C52E19), bronze (#B67C3B). These three were run through a colorblind safety check and pass. My darker green (#175149) failed that check as a series color (too dark and gray next to the red), so it serves as the ink for titles and single series charts instead. Good and bad use one diverging pair: green for good, rust (#AF4E24) for bad, with a neutral gray in the middle.
+3. Direct labels. Where a chart has several series, each line is labeled right on the chart as well as in the legend, so nobody has to match colors back and forth.
+4. One y axis per chart. When two measures have different scales, they get two panels stacked on the same x axis, never two y axes on one chart.
+5. A source line on every chart.
+
+# 1. Setup
+
+```{r packages}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(ggrepel)   # non overlapping text labels. install.packages("ggrepel") if missing
+
+proj_dir <- "."   # the repository root; open the .Rproj so this is the working directory
+out_dir  <- file.path(proj_dir, "data")
+fig_dir  <- file.path(proj_dir, "figures")
+dir.create(fig_dir, showWarnings = FALSE)
+
+scored   <- readRDS(file.path(out_dir, "called_pitches_scored_2026.rds"))
+swing    <- readRDS(file.path(out_dir, "re288_swing_table_2026.rds"))
+option   <- readRDS(file.path(out_dir, "option_value_2026.rds"))
+results  <- readRDS(file.path(out_dir, "model_results_2026.rds"))
+mfig     <- readRDS(file.path(out_dir, "model_figures_2026.rds"))
+games    <- readRDS(file.path(out_dir, "games_2026.rds"))
+```
+
+## Fonts
+
+I use the same three typefaces as the interactive tool, so the deck, the charts, and the tool look like one product: Fraunces for titles, Public Sans for everything else, and IBM Plex Mono where numbers need to line up.
+
+R cannot use Google Fonts on its own. The `showtext` package downloads them and renders them in plots. If it is not installed, or there is no internet connection, the code falls back to standard serif and sans fonts so nothing breaks.
+
+```{r fonts}
+# install.packages("showtext")   # one time
+font_title <- "serif"
+font_body  <- "sans"
+font_data  <- "mono"
+
+fonts_ok <- requireNamespace("showtext", quietly = TRUE) && tryCatch({
+  sysfonts::font_add_google("Fraunces", "Fraunces", regular.wt = 600, bold.wt = 700)
+  sysfonts::font_add_google("Public Sans", "Public Sans", regular.wt = 400, bold.wt = 600)
+  sysfonts::font_add_google("IBM Plex Mono", "IBM Plex Mono", regular.wt = 500)
+  TRUE
+}, error = function(e) FALSE)
+
+if (fonts_ok) {
+  showtext::showtext_auto()
+  font_title <- "Fraunces"
+  font_body  <- "Public Sans"
+  font_data  <- "IBM Plex Mono"
+}
+fonts_ok
+```
+
+## Palette and theme
+
+A ggplot theme is a reusable set of styling choices. Writing it once as a function means every chart gets identical fonts, colors, spacing, and grid lines, and changing the look later means editing one place.
+
+```{r theme}
+pal <- c(
+  ink    = "#10302B",   # titles and text
+  pine   = "#175149",   # single series marks
+  muted  = "#5A6F69",   # axis text, captions
+  grid   = "#E4EBE8",   # grid lines
+  green  = "#00917A",   # series 1, and "good"
+  red    = "#C52E19",   # series 2
+  bronze = "#B67C3B",   # series 3
+  rust   = "#AF4E24",   # "bad"
+  tan    = "#AC9765",   # reference lines (the rulebook zone)
+  mid    = "#EDEFEE"    # diverging midpoint (neutral gray)
+)
+series_cols <- unname(pal[c("green", "red", "bronze")])
+
+source_line <- "Data: MLB Stats API via baseballr, 2026 regular season. Chart: Jacob Milham."
+
+theme_abs <- function(base = 13) {
+  theme_minimal(base_size = base, base_family = font_body) +
+    theme(
+      plot.title    = element_text(family = font_title, size = base * 1.6, color = pal[["ink"]],
+                                   margin = margin(b = 4), lineheight = 1.05),
+      plot.subtitle = element_text(color = pal[["muted"]], size = base * 0.95, margin = margin(b = 14),
+                                   lineheight = 1.2),
+      plot.caption  = element_text(color = pal[["muted"]], size = base * 0.7, hjust = 0, margin = margin(t = 12)),
+      plot.title.position   = "plot",
+      plot.caption.position = "plot",
+      axis.title  = element_text(color = pal[["muted"]], size = base * 0.85),
+      axis.text   = element_text(color = pal[["muted"]], size = base * 0.8),
+      panel.grid.minor = element_blank(),
+      panel.grid.major = element_line(color = pal[["grid"]], linewidth = 0.4),
+      strip.text  = element_text(face = "bold", color = pal[["ink"]], hjust = 0, size = base * 0.9),
+      legend.position = "top",
+      legend.justification = "left",
+      legend.title = element_blank(),
+      legend.text  = element_text(color = pal[["ink"]], size = base * 0.85),
+      plot.background = element_rect(fill = "white", color = NA),
+      plot.margin = margin(18, 24, 12, 18)
+    )
+}
+
+# Save at 16:9 and 300 dpi. showtext needs to know the dpi so text scales correctly,
+# and I reset it afterward so on screen previews stay readable.
+save_fig <- function(p, name, width = 10, height = 5.625) {
+  if (fonts_ok) showtext::showtext_opts(dpi = 300)
+  ggsave(file.path(fig_dir, paste0(name, ".png")), p, width = width, height = height, dpi = 300, bg = "white")
+  if (fonts_ok) showtext::showtext_opts(dpi = 96)
+  invisible(p)
+}
+
+# Subtitles wrap automatically so long ones never run off the edge of the slide.
+# labs_w() is labs() with that wrapping built in.
+wrap <- function(x, width = 118) paste(strwrap(x, width), collapse = "\n")
+labs_w <- function(..., subtitle = NULL) {
+  if (is.null(subtitle)) labs(...) else labs(..., subtitle = wrap(subtitle))
+}
+
+pct_lab <- function(x, acc = 1) paste0(formatC(100 * x, format = "f", digits = acc - 1 + (acc < 1)), "%")
+pct_axis <- scales::label_percent(accuracy = 1)
+```
+
+# 2. Why context matters
+
+## What one call is worth
+
+The run swing from Part 2, by count, in three situations. The point to land: the same ball or strike call is worth very different amounts depending on the count and the runners, and that is the whole reason a challenge has to be timed.
+
+```{r fig-run-swing}
+situations <- tribble(
+  ~bases, ~outs, ~situation,
+  "___",  0,     "Bases empty, 0 outs",
+  "_2_",  1,     "Runner on 2nd, 1 out",
+  "123",  2,     "Bases loaded, 2 outs"
+)
+count_order <- c("0-0", "0-1", "0-2", "1-0", "1-1", "1-2", "2-0", "2-1", "2-2", "3-0", "3-1", "3-2")
+
+rs <- swing |>
+  inner_join(situations, by = c("bases", "outs")) |>
+  mutate(count = factor(paste0(balls, "-", strikes), levels = count_order),
+         situation = factor(situation, levels = situations$situation),
+         run_swing = pmax(run_swing, 0))
+
+lo <- rs |> filter(situation == "Bases empty, 0 outs", count == "0-0") |> pull(run_swing)
+hi <- rs |> filter(situation == "Bases loaded, 2 outs", count == "3-2") |> pull(run_swing)
+
+p_swing <- ggplot(rs, aes(count, run_swing, color = situation, group = situation)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2.6) +
+  geom_text_repel(data = rs |> filter(count == "3-2"),
+                  aes(label = situation), hjust = 0, nudge_x = 0.35, direction = "y",
+                  xlim = c(12.3, NA), segment.color = NA, size = 3.6,
+                  family = font_body, show.legend = FALSE, seed = 608) +
+  scale_color_manual(values = series_cols) +
+  scale_x_discrete(expand = expansion(add = c(0.5, 3.4))) +
+  scale_y_continuous(labels = function(x) sprintf("%.2f", x), limits = c(0, NA)) +
+  labs_w(title = sprintf("A full count call with the bases loaded is worth %d times a 0-0 call", round(hi / lo)),
+       subtitle = sprintf("Runs swung by flipping one ball or strike call. %.2f runs at 0-0 with the bases empty, %.2f at 3-2 with the bases loaded.", lo, hi),
+       x = "Count (balls-strikes)", y = "Runs at stake", caption = paste(source_line, "Run values from a 2026 RE288 matrix.")) +
+  theme_abs()
+p_swing
+save_fig(p_swing, "01_run_swing_by_count")
+```
+
+# 3. How the zone really works
+
+## The ABS boundary on each edge
+
+From Part 3's edge logistic model: the chance ABS calls a strike as a fastball moves past each listed edge. Where each curve crosses 50% is the real ABS edge.
+
+```{r fig-boundary}
+bg <- mfig$boundary_grid |>
+  mutate(edge = factor(edge, levels = c("Side of plate", "Top of zone", "Bottom of zone")))
+cross <- mfig$crossings |>
+  ungroup() |>
+  mutate(edge = factor(edge, levels = levels(bg$edge)),
+         label = sprintf("%s: real edge %+.1f in", edge, inches_beyond_edge))
+
+p_boundary <- ggplot(bg, aes(d, p_strike, color = edge)) +
+  geom_hline(yintercept = 0.5, linetype = "dashed", color = pal[["muted"]], linewidth = 0.4) +
+  geom_vline(xintercept = 0, color = pal[["tan"]], linewidth = 0.8) +
+  annotate("text", x = -0.15, y = 0.06, label = "Listed edge", hjust = 1, size = 3.4,
+           color = pal[["muted"]], family = font_body) +
+  geom_line(linewidth = 1.1) +
+  geom_point(data = cross, aes(inches_beyond_edge, 0.5), size = 3, show.legend = FALSE) +
+  geom_text(data = cross |> arrange(edge) |> mutate(y = c(0.86, 0.78, 0.70)),
+            aes(x = 2.6, y = y, label = label), hjust = 0, size = 3.7,
+            family = font_body, show.legend = FALSE) +
+  scale_color_manual(values = series_cols) +
+  scale_y_continuous(labels = pct_axis) +
+  labs_w(title = "The ABS zone runs past the rulebook lines",
+       subtitle = "Chance ABS calls a strike as a fastball moves past each listed edge. Dots mark the 50% point, the real edge.",
+       x = "Inches beyond the listed edge (negative = inside the zone)", y = "Chance ABS calls a strike",
+       caption = paste(source_line, "Edge specific logistic regression, trained March to July.")) +
+  theme_abs()
+p_boundary
+save_fig(p_boundary, "02_abs_boundary_curves")
+```
+
+## Umpires versus ABS at the edge
+
+For every called pitch, I compare how often the umpire called a strike with how often ABS would, at each distance from the edge. ABS is a steep step. Umpires are a gentle slope: they call some strikes well outside the zone and some balls well inside it.
+
+```{r fig-umpire}
+ump <- scored |>
+  filter(edge_dist_in > -4, edge_dist_in < 5) |>
+  mutate(bin = round(edge_dist_in * 4) / 4,
+         edge = factor(recode(nearest_edge, side = "Side of plate", top = "Top of zone", bottom = "Bottom of zone"),
+                       levels = c("Side of plate", "Top of zone", "Bottom of zone"))) |>
+  group_by(edge, bin) |>
+  summarise(n = n(),
+            Umpires = mean(original_call == "strike"),
+            ABS = mean(p_abs_strike), .groups = "drop") |>
+  filter(n >= 50) |>
+  pivot_longer(c(Umpires, ABS), names_to = "who", values_to = "rate") |>
+  mutate(who = factor(who, levels = c("ABS", "Umpires")))
+
+p_ump <- ggplot(ump, aes(bin, rate, color = who)) +
+  geom_vline(xintercept = 0, color = pal[["tan"]], linewidth = 0.6) +
+  geom_line(linewidth = 1.05) +
+  facet_wrap(~ edge, nrow = 1) +
+  scale_color_manual(values = series_cols[1:2]) +
+  scale_y_continuous(labels = pct_axis) +
+  labs_w(title = "ABS draws a sharp line. Umpires draw a blurry one.",
+       subtitle = "Share of pitches called strikes, by distance from the listed zone edge (0 = the edge)",
+       x = "Inches from the listed edge (negative = inside)", y = "Called a strike",
+       caption = paste(source_line, "ABS rates from the boosting model; umpire rates are actual calls.")) +
+  theme_abs()
+p_ump
+save_fig(p_ump, "03_umpire_vs_abs")
+```
+
+# 4. How players behave
+
+## Where players challenge, and where they win
+
+The x axis is `case_strength_in` from Part 1: how many inches the pitch sat on the challenger's side of the boundary. Positive means the call was wrong and the challenger had a case. The top panel shows how often players challenge at each distance. The bottom shows how often those challenges win. They get separate panels because the rates live on very different scales.
+
+```{r fig-behavior}
+beh <- scored |>
+  filter(case_strength_in > -3, case_strength_in < 4) |>
+  mutate(bin = round(case_strength_in * 4) / 4)
+
+challenge_rate <- beh |>
+  filter(chal_left_now > 0) |>
+  group_by(bin) |>
+  summarise(n = n(), rate = mean(challenged), .groups = "drop") |>
+  filter(n >= 50) |>
+  mutate(panel = "How often players challenge")
+
+win_rate <- beh |>
+  filter(challenged) |>
+  group_by(bin) |>
+  summarise(n = n(), rate = mean(overturned), .groups = "drop") |>
+  filter(n >= 30) |>
+  mutate(panel = "How often a challenge wins")
+
+behavior <- bind_rows(challenge_rate, win_rate) |>
+  mutate(panel = factor(panel, levels = c("How often players challenge", "How often a challenge wins")))
+
+peak <- challenge_rate |> slice_max(rate, n = 1)
+
+p_behavior <- ggplot(behavior, aes(bin, rate)) +
+  geom_vline(xintercept = 0, color = pal[["tan"]], linewidth = 0.6) +
+  geom_line(color = pal[["pine"]], linewidth = 1.05) +
+  geom_point(color = pal[["pine"]], size = 1.6) +
+  facet_wrap(~ panel, ncol = 1, scales = "free_y") +
+  scale_y_continuous(labels = pct_axis) +
+  labs_w(title = "Past the line, challenges win. Most still go unchallenged.",
+       subtitle = sprintf("Called pitches by inches on the challenger's side of the boundary. Even at the peak, only %s of calls get challenged.",
+                          pct_lab(peak$rate)),
+       x = "Inches on the challenger's side of the boundary (positive = the call was wrong)", y = NULL,
+       caption = paste(source_line, "Challenge rate counts only pitches where the team had a challenge left.")) +
+  theme_abs()
+p_behavior
+save_fig(p_behavior, "04_challenge_and_win_rate_by_distance", height = 6.5)
+```
+
+# 5. The models
+
+## Model comparison
+
+The course requires comparing training and test results. Each model gets two points per measure: hollow for training data, solid for the August and September test data. A big gap between them means the model memorized training data rather than learning the zone.
+
+```{r fig-models}
+mres <- as.data.frame(results) |>
+  tibble::rownames_to_column("row") |>
+  filter(!grepl("OOB", row)) |>
+  mutate(set   = if_else(grepl("\\(test\\)", row), "Test (Aug to Sep)", "Training (Mar to Jul)"),
+         model = sub(" \\((train|test)\\)", "", row),
+         model = factor(sub("^\\d ", "", model),
+                        levels = rev(c("Baseline logistic", "Edge logistic", "Random forest", "Boosting")))) |>
+  select(model, set, accuracy, log_loss) |>
+  pivot_longer(c(accuracy, log_loss), names_to = "metric", values_to = "value") |>
+  mutate(metric = recode(metric, accuracy = "Accuracy (higher is better)", log_loss = "Log loss (lower is better)"))
+
+p_models <- ggplot(mres, aes(value, model)) +
+  geom_line(aes(group = model), color = pal[["grid"]], linewidth = 2) +
+  geom_point(aes(shape = set), size = 3.6, color = pal[["pine"]], stroke = 1.2, fill = pal[["pine"]]) +
+  scale_shape_manual(values = c("Test (Aug to Sep)" = 21, "Training (Mar to Jul)" = 1)) +
+  facet_wrap(~ metric, scales = "free_x") +
+  labs_w(title = "Boosting wins, but the big jump comes from measuring each edge",
+       subtitle = "Predicting the ABS call on challenged pitches. Solid points are the test months the models never saw.",
+       x = NULL, y = NULL, caption = source_line) +
+  theme_abs() +
+  theme(panel.grid.major.y = element_blank())
+p_models
+save_fig(p_models, "05_model_comparison")
+```
+
+## Calibration
+
+```{r fig-calibration}
+calib <- mfig$test_preds |>
+  mutate(bin = cut(p, breaks = seq(0, 1, 0.1), include.lowest = TRUE),
+         model = sub("^\\d ", "", model),
+         model = factor(model, levels = c("Baseline logistic", "Edge logistic", "Random forest", "Boosting"))) |>
+  group_by(model, bin) |>
+  summarise(predicted = mean(p), actual = mean(y), n = n(), .groups = "drop") |>
+  filter(n >= 20)
+
+p_calib <- ggplot(calib, aes(predicted, actual)) +
+  geom_abline(linetype = "dashed", color = pal[["muted"]], linewidth = 0.4) +
+  geom_line(color = pal[["pine"]], linewidth = 0.9) +
+  geom_point(aes(size = n), color = pal[["pine"]], alpha = 0.9) +
+  scale_size_area(max_size = 5, guide = "none") +
+  facet_wrap(~ model, nrow = 1) +
+  scale_x_continuous(labels = pct_axis, breaks = c(0, 0.5, 1), expand = expansion(mult = 0.08)) +
+  scale_y_continuous(labels = pct_axis, breaks = c(0, 0.5, 1)) +
+  labs_w(title = "Reliable at the extremes, noisier in the middle",
+       subtitle = "Test pitches grouped in 10 point bins of predicted probability. The dashed line is perfect calibration. Point size shows how many pitches: most land near 0% or 100%, where every model is on the line.",
+       x = "Predicted chance of an ABS strike", y = "Actual share",
+       caption = source_line) +
+  theme_abs() +
+  theme(panel.spacing = unit(1.6, "lines"), aspect.ratio = 1)
+p_calib
+save_fig(p_calib, "06_calibration")
+```
+
+## What the models learned
+
+```{r fig-importance}
+feature_names <- c(
+  side_d = "Distance past side of plate", top_d = "Distance above zone top", bot_d = "Distance below zone bottom",
+  px = "Horizontal location", pz_rel = "Height relative to zone center", pfx_x = "Horizontal movement",
+  pfx_z = "Vertical movement", velo = "Velocity", pitch_group = "Pitch type", bat_side = "Batter handedness",
+  pitch_hand = "Pitcher handedness", sz_height = "Batter zone height"
+)
+
+imp <- mfig$importance |>
+  mutate(label = feature_names[feature],
+         label = factor(label, levels = label[order(importance)]),
+         is_edge = feature %in% c("side_d", "top_d", "bot_d"))
+
+p_imp <- ggplot(imp, aes(importance, label)) +
+  geom_col(aes(fill = is_edge), width = 0.7) +
+  scale_fill_manual(values = c(`TRUE` = pal[["pine"]], `FALSE` = "#9DB3AC"), guide = "none") +
+  labs_w(title = "Location drives the ABS call. Everything else is a footnote.",
+       subtitle = "Random forest variable importance: how much accuracy falls when each feature is scrambled. Dark bars are the three edge distances.",
+       x = "Mean decrease in accuracy", y = NULL, caption = source_line) +
+  theme_abs() +
+  theme(panel.grid.major.y = element_blank())
+p_imp
+save_fig(p_imp, "07_variable_importance")
+```
+
+# 6. Who decides well
+
+## Challenge success by role
+
+```{r fig-roles}
+roles <- scored |>
+  filter(challenged, challenger_role != "unknown") |>
+  group_by(role = challenger_role) |>
+  summarise(n = n(), win = mean(overturned), .groups = "drop") |>
+  mutate(role = factor(tools::toTitleCase(role), levels = c("Catcher", "Batter", "Pitcher")))
+
+p_roles <- ggplot(roles, aes(role, win)) +
+  geom_col(fill = pal[["pine"]], width = 0.55) +
+  geom_text(aes(label = sprintf("%s\n%s challenges", pct_lab(win, 1.1), format(n, big.mark = ","))),
+            vjust = -0.35, size = 4, family = font_body, color = pal[["ink"]], lineheight = 1) +
+  scale_y_continuous(labels = pct_axis, limits = c(0, 0.75), expand = expansion(mult = c(0, 0.02))) +
+  labs_w(title = "Catchers win the most challenges. Pitchers win the fewest.",
+       subtitle = "Share of 2026 ABS challenges that overturned the call, by who challenged",
+       x = NULL, y = "Challenges won", caption = source_line) +
+  theme_abs() +
+  theme(panel.grid.major.x = element_blank())
+p_roles
+save_fig(p_roles, "08_success_by_role")
+```
+
+## Teams: value captured versus value missed
+
+Each dot is a team. Across, the expected value of the challenges it made. Up, the expected value of good challenges it passed on. The gray lines are league medians and split the chart into four kinds of teams.
+
+```{r fig-teams}
+short_name <- function(x) {
+  two_word <- c("Red Sox", "White Sox", "Blue Jays")
+  out <- sub(".* ", "", x)
+  for (t in two_word) out[grepl(paste0(t, "$"), x)] <- t
+  out
+}
+
+team_names <- bind_rows(games |> select(team_id = home_id, team = home_name),
+                        games |> select(team_id = away_id, team = away_name)) |>
+  distinct(team_id, .keep_all = TRUE)
+
+teams <- scored |>
+  filter(!is.na(ev)) |>
+  group_by(team_id = chal_team_id) |>
+  summarise(captured = sum(ev[challenged]),
+            missed   = sum(ev[!challenged & should_challenge]), .groups = "drop") |>
+  left_join(team_names, by = "team_id") |>
+  mutate(label = short_name(team), royals = team == "Kansas City Royals")
+
+mx <- median(teams$captured); my <- median(teams$missed)
+xr <- range(teams$captured); yr <- range(teams$missed)
+
+p_teams <- ggplot(teams, aes(captured, missed)) +
+  geom_vline(xintercept = mx, color = pal[["grid"]], linewidth = 0.8) +
+  geom_hline(yintercept = my, color = pal[["grid"]], linewidth = 0.8) +
+  annotate("text", x = xr[2], y = yr[1], label = "Sharp and decisive", hjust = 1, vjust = 0,
+           size = 3.6, color = pal[["green"]], family = font_body, fontface = "bold") +
+  annotate("text", x = xr[1], y = yr[2], label = "Leaving the most behind", hjust = 0, vjust = 1,
+           size = 3.6, color = pal[["rust"]], family = font_body, fontface = "bold") +
+  geom_point(aes(color = royals), size = 3) +
+  geom_text_repel(aes(label = label, color = royals), size = 3.3, family = font_body,
+                  max.overlaps = 30, seed = 608, segment.color = pal[["grid"]], box.padding = 0.3) +
+  scale_color_manual(values = c(`TRUE` = pal[["red"]], `FALSE` = pal[["pine"]]), guide = "none") +
+  labs_w(title = "Every team leaves more value on the table than it captures",
+       subtitle = sprintf("Expected runs from challenges made (across) and good challenges passed on (up). League total: %s runs captured, %s missed.",
+                          format(round(sum(teams$captured)), big.mark = ","), format(round(sum(teams$missed)), big.mark = ",")),
+       x = "Value captured (expected runs)", y = "Value missed (expected runs)",
+       caption = paste(source_line, "Lines are league medians.")) +
+  theme_abs()
+p_teams
+save_fig(p_teams, "09_team_quadrant", height = 6.2)
+```
+
+Check the title against the data before presenting: it is only true if every team's missed value is larger than its captured value.
+
+```{r check-team-title}
+all(teams$missed > teams$captured)
+```
+
+## Batters: best and worst decision makers
+
+Net decision value is the value a hitter captured with the challenges he made, minus the value of good challenges he passed on. I show the 10 best and 10 worst among hitters with at least 10 challenges.
+
+```{r fig-batters}
+batters <- scored |>
+  filter(original_call == "strike", !is.na(ev)) |>
+  group_by(batter_id, batter_name) |>
+  summarise(challenges = sum(challenged & challenger_role == "batter", na.rm = TRUE),
+            captured   = sum(ev[challenged & challenger_role == "batter"], na.rm = TRUE),
+            missed     = sum(ev[!challenged & should_challenge]), .groups = "drop") |>
+  filter(challenges >= 10) |>
+  mutate(net = captured - missed)
+
+bat_plot <- bind_rows(batters |> slice_max(net, n = 10), batters |> slice_min(net, n = 10)) |>
+  mutate(batter_name = factor(batter_name, levels = batter_name[order(net)]),
+         good = net > 0)
+
+p_batters <- ggplot(bat_plot, aes(net, batter_name, fill = good)) +
+  geom_col(width = 0.7) +
+  geom_vline(xintercept = 0, color = pal[["ink"]], linewidth = 0.4) +
+  scale_fill_manual(values = c(`TRUE` = pal[["green"]], `FALSE` = pal[["rust"]]), guide = "none") +
+  labs_w(title = "Some of the best eyes in baseball leave the most on the table",
+       subtitle = "Net decision value: value captured by a hitter's challenges minus value of good challenges he let go. 10 best and 10 worst, min. 10 challenges.",
+       x = "Net decision value (expected runs)", y = NULL, caption = source_line) +
+  theme_abs() +
+  theme(panel.grid.major.y = element_blank())
+p_batters
+save_fig(p_batters, "10_batter_decisions", height = 6.5)
+```
+
+## Catchers: total value added
+
+Catchers can only be graded on the challenges they made, since the data does not say which catcher was behind the plate on unchallenged pitches.
+
+```{r fig-catchers}
+catchers <- scored |>
+  filter(challenged, challenger_role == "catcher", !is.na(ev)) |>
+  group_by(chal_player_name) |>
+  summarise(challenges = n(), total = sum(ev), .groups = "drop") |>
+  filter(challenges >= 30)
+
+catch_plot <- bind_rows(catchers |> slice_max(total, n = 8), catchers |> slice_min(total, n = 8)) |>
+  distinct(chal_player_name, .keep_all = TRUE) |>
+  mutate(chal_player_name = factor(chal_player_name, levels = chal_player_name[order(total)]),
+         good = total > 0)
+
+p_catchers <- ggplot(catch_plot, aes(total, chal_player_name, fill = good)) +
+  geom_col(width = 0.7) +
+  geom_vline(xintercept = 0, color = pal[["ink"]], linewidth = 0.4) +
+  geom_text(aes(label = paste0(challenges, " ch."), hjust = if_else(good, -0.15, 1.15)),
+            size = 3.2, family = font_body, color = pal[["muted"]]) +
+  scale_x_continuous(expand = expansion(mult = 0.15)) +
+  scale_fill_manual(values = c(`TRUE` = pal[["green"]], `FALSE` = pal[["rust"]]), guide = "none") +
+  labs_w(title = "The best catchers turn challenges into runs",
+       subtitle = "Total expected value of each catcher's challenges: the 8 highest and 8 lowest totals, min. 30 challenges. Every qualified catcher added value.",
+       x = "Total value added (expected runs)", y = NULL, caption = source_line) +
+  theme_abs() +
+  theme(panel.grid.major.y = element_blank())
+p_catchers
+save_fig(p_catchers, "11_catcher_decisions", height = 6)
+```
+
+# 7. The answer: how sure do you need to be?
+
+This is the closing slide. Each cell is the confidence needed to challenge: the minimum chance the call is wrong that makes a challenge worth it. It is shown for a typical middle of the game spot: 5th inning, 1 out, both challenges in hand. Low numbers (green) mean challenge on a hunch. High numbers (rust) mean only challenge a sure thing.
+
+```{r fig-break-even}
+cost_5 <- option |> filter(inning == 5) |> pull(value_second)
+base_labels <- c("___" = "Empty", "1__" = "1st", "_2_" = "2nd", "__3" = "3rd",
+                 "12_" = "1st & 2nd", "1_3" = "1st & 3rd", "_23" = "2nd & 3rd", "123" = "Loaded")
+
+be <- swing |>
+  filter(outs == 1) |>
+  mutate(run_swing = pmax(run_swing, 0),
+         break_even = if_else(run_swing < 0.01, NA_real_, cost_5 / (run_swing + cost_5)),
+         count = factor(paste0(balls, "-", strikes), levels = rev(count_order)),
+         base  = factor(base_labels[bases], levels = base_labels),
+         lab   = if_else(is.na(break_even), "n/a", pct_lab(break_even)))
+
+p_be <- ggplot(be, aes(base, count, fill = break_even)) +
+  geom_tile(color = "white", linewidth = 1.2) +
+  geom_text(aes(label = lab, color = break_even > 0.48 | break_even < 0.06),
+            size = 3.5, family = font_data, show.legend = FALSE) +
+  scale_color_manual(values = c(`TRUE` = "white", `FALSE` = pal[["ink"]]), na.value = pal[["muted"]]) +
+  scale_fill_gradient2(low = pal[["green"]], mid = pal[["mid"]], high = pal[["rust"]], midpoint = 0.3,
+                       limits = c(0, 0.6), oob = scales::squish, na.value = "#F6F7F6",
+                       labels = pct_axis, name = "Confidence needed") +
+  scale_x_discrete(position = "top") +
+  labs_w(title = "How sure do you need to be before you challenge?",
+       subtitle = sprintf("Minimum chance the call is wrong that makes a challenge worth it. 5th inning, 1 out, 2 challenges left (a lost one costs %.3f runs).", cost_5),
+       x = "Runners on base", y = "Count",
+       caption = paste(source_line, "n/a: a ball and a strike are worth about the same here.")) +
+  theme_abs() +
+  theme(panel.grid = element_blank(), legend.position = "right", legend.justification = "center",
+        legend.title = element_text(color = pal[["muted"]], size = 10),
+        axis.text.y = element_text(family = font_data, color = pal[["ink"]]))
+p_be
+save_fig(p_be, "12_break_even_heatmap", height = 6.5)
+```
+
+# 8. Appendix charts
+
+## The invisible inch
+
+Among pitches the model was more than 99% sure were called wrong, where the hurt team still had a challenge and did not use it: how far past the line were they? This is the human side of the "value missed" numbers.
+
+```{r fig-invisible-inch}
+sure_misses <- scored |>
+  filter(!challenged, p_win > 0.99, chal_left_now > 0, case_strength_in > -1, case_strength_in < 6)
+med_miss <- median(sure_misses$case_strength_in)
+
+p_inch <- ggplot(sure_misses, aes(case_strength_in)) +
+  geom_histogram(binwidth = 0.25, boundary = 0, fill = pal[["pine"]], color = "white", linewidth = 0.3) +
+  geom_vline(xintercept = med_miss, color = pal[["red"]], linewidth = 1) +
+  annotate("text", x = med_miss + 0.12, y = Inf, vjust = 1.6, hjust = 0, size = 3.8,
+           label = sprintf("Median: %.1f inches", med_miss), color = pal[["red"]], family = font_body) +
+  scale_y_continuous(labels = scales::label_comma(), expand = expansion(mult = c(0, 0.08))) +
+  labs_w(title = "Most sure things that went unchallenged missed by about an inch",
+       subtitle = sprintf("%s unchallenged calls the model was 99%%+ sure were wrong, by inches past the boundary. Certain to the computer, nearly invisible to the eye.",
+                          format(nrow(sure_misses), big.mark = ",")),
+       x = "Inches past the boundary (on the hurt team's side)", y = "Pitches", caption = source_line) +
+  theme_abs() +
+  theme(panel.grid.major.x = element_blank())
+p_inch
+save_fig(p_inch, "13_invisible_inch")
+```
+
+## Plate discipline and spotting bad calls
+
+```{r fig-discipline}
+selection <- scored |>
+  filter(original_call == "strike", !is.na(discipline_score)) |>
+  group_by(batter_id, batter_name, discipline_score) |>
+  summarise(batter_challenges = sum(challenged & challenger_role == "batter", na.rm = TRUE),
+            clear_misses = sum(p_win > 0.8 & bat_chal_left > 0),
+            spotted_rate = mean(challenged[p_win > 0.8 & bat_chal_left > 0]), .groups = "drop") |>
+  filter(batter_challenges >= 5, clear_misses >= 5)
+
+r_disc <- cor(selection$discipline_score, selection$spotted_rate)
+
+p_disc <- ggplot(selection, aes(discipline_score, spotted_rate)) +
+  geom_point(color = pal[["pine"]], alpha = 0.75, size = 2.4) +
+  geom_smooth(method = "lm", color = pal[["bronze"]], fill = pal[["grid"]], linewidth = 1) +
+  scale_y_continuous(labels = pct_axis) +
+  labs_w(title = "A good eye barely helps hitters catch bad calls",
+       subtitle = sprintf("Each dot is a hitter: plate discipline score vs. share of clearly wrong strike calls (80%%+) he challenged. Correlation: %.2f.", r_disc),
+       x = "Plate discipline score (BB%, BB/K, Z-Swing minus O-Swing; z-score composite)",
+       y = "Clear misses challenged", caption = source_line) +
+  theme_abs()
+p_disc
+save_fig(p_disc, "14_discipline_vs_spotting")
+```
+
+# What comes next
+
+All fourteen charts are now in the `figures` folder as 300 dpi PNGs. Next is the slide deck: one chart per slide, its active title as the slide headline, and one or two lines of what it means for a front office.

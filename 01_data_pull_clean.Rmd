@@ -1,0 +1,753 @@
+---
+title: "ABS Challenge Project, Part 1: Pulling and Cleaning the 2026 Data"
+author: "Jacob Milham"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+# The big picture
+
+Before writing any code, it helps to know what I want to end up with. This notebook builds three tables.
+
+1. `called_pitches`: every pitch in the 2026 regular season that the umpire called a ball or a strike. These are the only pitches that can be challenged under ABS, so this is the full pool of "challenge opportunities." Each row knows where the pitch crossed the plate, the count, the game situation, and whether anyone challenged it.
+2. `abs_challenges`: the subset of those pitches that someone actually challenged, with the result (overturned or not), who challenged (batter, pitcher, or catcher), and the umpire's original call.
+3. `batter_discipline`: one row per qualified hitter, scoring his strike zone judgment from walk rate, walk to strikeout ratio, and Z-Swing minus O-Swing.
+
+The second table gives me the main prediction target, `overturned`. The first table lets me answer the bigger questions later, like which pitches should have been challenged and weren't. The third lets me ask whether the hitters who see the zone best are also the best challengers.
+
+Why pull from the MLB Stats API (through `baseballr::mlb_pbp()`) instead of Statcast Search? Because the game feed attaches the challenge record directly to the pitch it belongs to. Statcast Search does not return that in its standard export, so I would have to stitch two sources together. One source means fewer joins and fewer ways for the data to go wrong.
+
+The workflow follows the order you will see in most real projects:
+
+1. Get the list of games (the schedule).
+2. Pull each game's raw data and save it to disk.
+3. Stack the games into one table.
+4. Filter to the rows I care about.
+5. Build the labels (target variable).
+6. Build the features (predictors).
+7. Build the batter judgment scores.
+8. Check that the data looks right.
+9. Save the clean tables.
+
+# 1. Setup
+
+```{r packages}
+library(baseballr)  # MLB data access (version 2.0.0 or later)
+library(dplyr)      # data wrangling: filter, mutate, group_by, joins
+library(purrr)      # map functions for looping over many games
+library(tidyr)      # replace_na and other tidying helpers
+library(readr)      # write_csv for the shareable data files
+
+packageVersion("baseballr")
+```
+
+I set one folder for the whole project and build every path from it. Hard coding a single location at the top means that if you ever move the project, you change one line instead of hunting through the file.
+
+```{r paths}
+proj_dir <- "."   # the repository root; open the .Rproj so this is the working directory
+raw_dir  <- file.path(proj_dir, "data", "raw_games")   # one file per game
+out_dir  <- file.path(proj_dir, "data")                 # clean tables
+
+dir.create(raw_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+Notice the forward slashes in the path. R accepts them on Windows, and they avoid the escaping headaches that backslashes cause.
+
+# 2. Get the 2026 schedule
+
+To pull games, I first need their IDs. Every MLB game has a unique `game_pk`, and `mlb_schedule()` returns one row per scheduled game.
+
+The raw schedule is messier than you might expect. It includes spring training, the All Star Game, and the postseason, and it also lists postponed games and suspended games. A suspended game can appear twice (once on the day it started, once on the day it finished) with the same `game_pk`. So I filter in three steps:
+
+1. `game_type == "R"` keeps only regular season games.
+2. The status filter keeps only games that were actually played to completion.
+3. `distinct(game_pk)` removes the duplicate rows from suspended games.
+
+I also keep the home and away team IDs. The challenge record identifies the challenging team by ID, so I will need these later to figure out whether the batting or fielding team challenged.
+
+```{r schedule}
+sched_raw <- mlb_schedule(season = 2026, level_ids = "1")
+
+games <- sched_raw |>
+  filter(
+    game_type == "R",
+    status_abstract_game_state == "Final",
+    !grepl("Postponed|Cancelled|Suspended", status_detailed_state)
+  ) |>
+  distinct(game_pk, .keep_all = TRUE) |>
+  select(
+    game_pk,
+    official_date,
+    home_id   = teams_home_team_id,
+    away_id   = teams_away_team_id,
+    home_name = teams_home_team_name,
+    away_name = teams_away_team_name
+  )
+
+nrow(games)   # a full season is 2,430 games; expect very close to that
+```
+
+Always check a count like this. If you see 4,000, something duplicated. If you see 1,200, a filter was too strict. Catching that here saves hours later.
+
+# 3. Pull every game, with caching
+
+This is the slow step. Each call to `mlb_pbp()` downloads one game's full feed, which takes a second or two. Across about 2,430 games, that is roughly an hour or more.
+
+Two habits make long pulls painless.
+
+Caching. I save each game to its own `.rds` file the moment it downloads. Before pulling a game, I check whether its file already exists and skip it if so. If my laptop sleeps or the connection drops at game 1,500, I rerun the chunk and it picks up where it stopped instead of starting over.
+
+Failing gracefully. If one game errors out (a server hiccup, an odd feed), I do not want the whole loop to crash. `tryCatch()` catches the error, returns `NULL`, and the loop moves on. I count the failures afterward and retry them.
+
+I also pass `add_base_state = TRUE`, which tells baseballr to work out which bases were occupied before each pitch. Runners on base change how much a ball or strike is worth, so that will matter for the challenge decision.
+
+The short `Sys.sleep()` pause is a courtesy to MLB's servers. Firing thousands of requests as fast as possible is a good way to get temporarily blocked.
+
+```{r pull-function}
+pull_game <- function(pk) {
+  path <- file.path(raw_dir, paste0(pk, ".rds"))
+
+  # Already downloaded? Skip it.
+  if (file.exists(path)) return(TRUE)
+
+  pbp <- tryCatch(
+    mlb_pbp(game_pk = pk, add_base_state = TRUE),
+    error = function(e) NULL
+  )
+
+  # Nothing came back: report failure, save nothing
+  if (is.null(pbp) || nrow(pbp) == 0) return(FALSE)
+
+  saveRDS(pbp, path)
+  Sys.sleep(0.25)
+  TRUE
+}
+```
+
+Start in test mode. Pulling 20 games first lets me confirm everything works end to end in under a minute. Once the rest of the notebook runs cleanly on those 20, flip `test_mode` to `FALSE` and pull the full season.
+
+```{r pull-games}
+test_mode <- TRUE
+
+pks <- if (test_mode) head(games$game_pk, 20) else games$game_pk
+
+results <- logical(length(pks))
+for (i in seq_along(pks)) {
+  results[i] <- pull_game(pks[i])
+  if (i %% 100 == 0) message("Pulled ", i, " of ", length(pks))
+}
+
+table(results)   # TRUE = saved or already on disk, FALSE = failed
+```
+
+If any games failed, simply run the chunk again. Successful games are skipped, so only the failures get retried.
+
+# 4. Stack the games into one table
+
+Now I read every saved game and combine them. Two problems come up here, and both teach something useful.
+
+Problem one: the feed has well over 100 columns, and stacking all of them for 2,430 games uses a lot of memory. I only need a few dozen, so I trim each game down as I read it.
+
+Problem two: the challenge columns (`reviewDetails...`) only exist in a game where at least one challenge happened. `mlb_pbp()` builds columns from whatever the feed contains, so a game with no challenges simply has no `reviewDetails` columns at all. Using `any_of()` selects the columns that exist and quietly ignores the ones that do not. Then `bind_rows()` lines up columns by name and fills `NA` wherever a game was missing one.
+
+Problem three, which I only discovered after the first full run: MLB stores a challenge in one of two places, and `mlb_pbp()` handles them differently.
+
+1. A challenge in the middle of an at bat is stored on the pitch itself (the pitch level). This is what I saw in the Royals vs. Padres check.
+2. A challenge on the pitch that ends the at bat (ball four, or a called strike three) is stored on the at bat record instead (the play level). `mlb_pbp()` joins at bat information onto every pitch in that at bat, so one challenge gets copied onto all five or six pitches.
+3. When a game has both kinds, the join creates two columns with the same name. R keeps both by adding `.x` (pitch level) and `.y` (play level) to the end, and my column names no longer match. The first run lost every challenge in games like that, including the Royals game I checked by hand.
+
+The lesson is a general one: a package can be correct for the cases its author tested and still mishandle a new kind of data. The sanity checks in Step 12 are what caught this.
+
+The fix is a function that sorts every review field into two clean sets of columns before I trim anything: `ev_` columns for pitch level reviews and `pl_` columns for play level reviews. It handles all three situations above:
+
+1. If an `.x` or `.y` version exists, the suffix tells me which level it came from.
+2. If only the plain name exists, `details.hasReview` tells me. It is TRUE only on the exact pitch that was reviewed. Rows where the at bat was reviewed (`about.hasReview`) but the pitch was not must have inherited a play level review.
+
+```{r normalize-reviews}
+review_fields <- c(type  = "reviewType",
+                   over  = "isOverturned",
+                   team  = "challengeTeamId",
+                   pid   = "player.id",
+                   pname = "player.fullName")
+
+normalize_reviews <- function(df) {
+  get_col <- function(nm) if (nm %in% names(df)) df[[nm]] else rep(NA, nrow(df))
+
+  ev_rows <- coalesce(as.logical(get_col("details.hasReview")), FALSE)
+  pl_rows <- !ev_rows & coalesce(as.logical(get_col("about.hasReview")), FALSE)
+
+  for (f in names(review_fields)) {
+    base <- paste0("reviewDetails.", review_fields[[f]])
+    x <- paste0(base, ".x")
+    y <- paste0(base, ".y")
+
+    ev <- if (x %in% names(df)) get_col(x) else ifelse(ev_rows, as.character(get_col(base)), NA)
+    pl <- if (y %in% names(df)) get_col(y) else ifelse(pl_rows, as.character(get_col(base)), NA)
+
+    df[[paste0("ev_", f)]] <- as.character(ev)
+    df[[paste0("pl_", f)]] <- as.character(pl)
+  }
+  df
+}
+```
+
+Everything comes out as text for now so that games stack cleanly. I convert to proper types in Step 5.
+
+```{r stack}
+keep_cols <- c(
+  # identifiers
+  "game_pk", "game_date", "atBatIndex", "index", "pitchNumber", "playId", "isPitch",
+  # the call and the challenge
+  "details.call.code", "details.call.description", "details.hasReview", "about.hasReview",
+  # game state
+  "count.balls.start", "count.strikes.start", "count.outs.start", "count.outs.end",
+  "about.inning", "about.halfInning", "result.homeScore", "result.awayScore",
+  "result.eventType",
+  "pre_on_1b", "pre_on_2b", "pre_on_3b",
+  # players
+  "matchup.batter.id", "matchup.batter.fullName", "matchup.batSide.code",
+  "matchup.pitcher.id", "matchup.pitcher.fullName", "matchup.pitchHand.code",
+  # pitch characteristics and location
+  "details.type.code", "pitchData.startSpeed",
+  "pitchData.coordinates.pX", "pitchData.coordinates.pZ",
+  "pitchData.coordinates.pfxX", "pitchData.coordinates.pfxZ",
+  "pitchData.strikeZoneTop", "pitchData.strikeZoneBottom", "pitchData.zone"
+)
+
+read_slim <- function(path) {
+  readRDS(path) |>
+    normalize_reviews() |>
+    select(any_of(keep_cols), starts_with("ev_"), starts_with("pl_")) |>
+    # factors from different games carry different levels; plain text stacks cleanly
+    mutate(across(where(is.factor), as.character))
+}
+
+files <- list.files(raw_dir, pattern = "\\.rds$", full.names = TRUE)
+raw <- map(files, read_slim) |> bind_rows()
+
+dim(raw)
+```
+
+One quick check: how many rows carry each kind of review? Pitch level reviews should appear once per challenge. Play level counts will be larger, because each one is still copied across its whole at bat. I fix that in Step 8.
+
+```{r check-review-cols}
+raw |>
+  summarise(pitch_level_rows = sum(!is.na(ev_type)),
+            play_level_rows  = sum(!is.na(pl_type)))
+```
+
+# 5. Rename and fix data types
+
+The API's dotted names are accurate but long. Short, consistent names make every later line of code easier to read and type. I also fix a data type: `atBatIndex` arrives as text, and text sorts "10" before "2," which would scramble the pitch order inside a game. Converting to an integer fixes that.
+
+```{r rename}
+pitches <- raw |>
+  transmute(
+    game_pk, game_date,
+    ab_index     = as.integer(atBatIndex),
+    event_index  = as.integer(index),
+    pitch_number = as.integer(pitchNumber),
+    play_id      = playId,
+    is_pitch     = as.logical(isPitch),
+
+    call_code    = details.call.code,
+    call_desc    = details.call.description,
+    ev_type  = ev_type,
+    ev_over  = as.logical(ev_over),
+    ev_team  = as.integer(ev_team),
+    ev_pid   = as.integer(ev_pid),
+    ev_pname = ev_pname,
+    pl_type  = pl_type,
+    pl_over  = as.logical(pl_over),
+    pl_team  = as.integer(pl_team),
+    pl_pid   = as.integer(pl_pid),
+    pl_pname = pl_pname,
+
+    balls   = as.integer(count.balls.start),
+    strikes = as.integer(count.strikes.start),
+    outs        = as.integer(count.outs.start),   # already the pre-pitch outs (see Step 6)
+    ab_outs_end = as.integer(count.outs.end),     # outs when the at bat finished
+    inning  = as.integer(about.inning),
+    half    = about.halfInning,
+    ab_home_score_end = as.integer(result.homeScore),
+    ab_away_score_end = as.integer(result.awayScore),
+    pa_event = result.eventType,
+    on_1b = !is.na(pre_on_1b),
+    on_2b = !is.na(pre_on_2b),
+    on_3b = !is.na(pre_on_3b),
+
+    batter_id   = as.integer(matchup.batter.id),
+    batter_name = matchup.batter.fullName,
+    bat_side    = matchup.batSide.code,
+    pitcher_id  = as.integer(matchup.pitcher.id),
+    pitcher_name = matchup.pitcher.fullName,
+    pitch_hand  = matchup.pitchHand.code,
+
+    pitch_type = details.type.code,
+    velo       = as.numeric(pitchData.startSpeed),
+    px         = as.numeric(pitchData.coordinates.pX),
+    pz         = as.numeric(pitchData.coordinates.pZ),
+    pfx_x      = as.numeric(pitchData.coordinates.pfxX),
+    pfx_z      = as.numeric(pitchData.coordinates.pfxZ),
+    sz_top     = as.numeric(pitchData.strikeZoneTop),
+    sz_bot     = as.numeric(pitchData.strikeZoneBottom),
+    mlb_zone   = as.integer(pitchData.zone)
+  )
+```
+
+# 6. Rebuild the game state before each pitch
+
+This step is subtle, and it is a classic source of data leakage, so it is worth slowing down.
+
+A model should only use information that existed at the moment of the decision. The feed sometimes records the state after an event, and I have to check each field rather than assume.
+
+1. Score. `result.homeScore` is the score at the end of the at bat, not the start. Using it would leak the at bat's result into every pitch of it.
+2. Outs. Here the first version of this notebook got it wrong. It assumed the pitch level `count.outs` was the outs after each pitch and shifted it with `lag()`. Checking a real game showed otherwise: on a strikeout pitch, the value still shows the outs before the strikeout. The field is already the pre-pitch value, and shifting it made the first pitch after every out show one out too few. I now use it as is. The lesson: always verify what a field means on a few rows you can reason about by hand.
+3. The ball and strike count. baseballr 2.0.0 already converts it to the true pre-pitch count.
+
+For the score, the fix is `lag()`: the score at the start of an at bat equals the score at the end of the previous one. `lag()` shifts a column down one row, within a group, after I sort the rows into the order they happened. Here the group is the game.
+
+```{r game-state}
+# Score at the start of each at bat: previous at bat's ending score, within the game
+ab_scores <- pitches |>
+  distinct(game_pk, ab_index, ab_home_score_end, ab_away_score_end) |>
+  arrange(game_pk, ab_index) |>
+  group_by(game_pk) |>
+  mutate(
+    home_score = lag(ab_home_score_end, default = 0L),
+    away_score = lag(ab_away_score_end, default = 0L)
+  ) |>
+  ungroup() |>
+  select(game_pk, ab_index, home_score, away_score)
+
+pitches <- pitches |>
+  left_join(ab_scores, by = c("game_pk", "ab_index"))
+```
+
+# 7. Keep only called pitches
+
+ABS challenges only apply to pitches the umpire called. Swings, fouls, balls in play, and non-pitch events (pickoffs, mound visits, substitutions) can never be challenged, so they do not belong in my pool of opportunities.
+
+The call codes I keep are:
+
+1. `B` for ball.
+2. `*B` for a ball in the dirt.
+3. `C` for called strike.
+
+I filter only now, after Step 6, on purpose. The score calculation needed every at bat in the game to stay accurate, and later steps (the batter discipline scores and the run expectancy work in Part 2) need swings and other events that this filter removes.
+
+```{r called-only}
+called <- pitches |>
+  filter(is_pitch, call_code %in% c("B", "*B", "C"))
+
+nrow(called)
+```
+
+# 8. Build the challenge labels
+
+Here I turn the raw review fields into clean, model-ready columns.
+
+Which reviews count? The feed uses the same `reviewDetails` structure for every kind of review. In the Royals vs. Padres check, a manager challenge on a play at first base showed up with `reviewType = "MF"`, while the ball and strike challenges were `"MJ"`. So I keep only `MJ`.
+
+The original call. The pitch's `call_code` is the final call, after any challenge. When a challenge succeeds, the umpire's original call was the opposite. I need the original call because that is what the player saw and decided to challenge.
+
+Who challenged? The challenge record names the player. The rules only let the batter, pitcher, or catcher challenge, so I can work it out:
+
+1. Challenger is the batter: batter challenge.
+2. Challenger is the pitcher: pitcher challenge.
+3. Otherwise, if the challenging team is in the field, it is the catcher.
+
+To know which team is batting and which is fielding, I join the team IDs from the schedule. In the bottom half the home team bats, and in the top half the away team bats.
+
+## Placing play level challenges on the right pitch
+
+First I deal with the play level reviews from Step 4. A play level challenge belongs to the pitch that ended the at bat, so I:
+
+1. Find the last pitch of every at bat, using the full `pitches` table (the last pitch might not be a called pitch, so I cannot look for it in `called`).
+2. Collapse each play level review to one row per at bat with `distinct()`, which removes the copies `mlb_pbp()` made.
+3. Join that single review onto the last pitch only.
+
+```{r place-play-reviews}
+last_pitch <- pitches |>
+  filter(is_pitch) |>
+  group_by(game_pk, ab_index) |>
+  slice_max(event_index, n = 1, with_ties = FALSE) |>
+  ungroup() |>
+  select(game_pk, ab_index, event_index, last_call = call_code)
+
+play_reviews <- pitches |>
+  filter(pl_type == "MJ") |>
+  distinct(game_pk, ab_index, pl_type, pl_over, pl_team, pl_pid, pl_pname) |>
+  inner_join(last_pitch, by = c("game_pk", "ab_index"))
+
+# How many play level ABS challenges landed on a pitch that was not a called ball or strike?
+# This should be zero or very close to it. A big number would mean my assumption is wrong.
+play_reviews |> count(last_call_is_called = last_call %in% c("B", "*B", "C"))
+
+called <- called |>
+  select(-starts_with("pl_")) |>
+  left_join(play_reviews |> select(-last_call),
+            by = c("game_pk", "ab_index", "event_index"))
+```
+
+## Building the labels
+
+Now every challenge sits on exactly one pitch, either from the pitch level columns or the play level columns. I take the pitch level version when it exists and the play level version otherwise.
+
+```{r labels}
+called <- called |>
+  left_join(games |> select(game_pk, home_id, away_id), by = "game_pk") |>
+  mutate(
+    use_ev = coalesce(ev_type == "MJ", FALSE),
+    use_pl = !use_ev & coalesce(pl_type == "MJ", FALSE),
+    challenge_source = case_when(use_ev ~ "pitch", use_pl ~ "play", TRUE ~ NA_character_),
+
+    overturned       = if_else(use_ev, ev_over,  pl_over),
+    chal_team_id     = if_else(use_ev, ev_team,  pl_team),
+    chal_player_id   = if_else(use_ev, ev_pid,   pl_pid),
+    chal_player_name = if_else(use_ev, ev_pname, pl_pname),
+
+    bat_team_id = if_else(half == "bottom", home_id, away_id),
+    fld_team_id = if_else(half == "bottom", away_id, home_id),
+
+    # TRUE only for ABS ball/strike challenges
+    challenged = use_ev | use_pl,
+    overturned = if_else(challenged, coalesce(overturned, FALSE), NA),
+
+    final_call    = if_else(call_code == "C", "strike", "ball"),
+    original_call = case_when(
+      challenged & overturned & final_call == "strike" ~ "ball",
+      challenged & overturned & final_call == "ball"   ~ "strike",
+      TRUE ~ final_call
+    ),
+
+    challenger_role = case_when(
+      !challenged                    ~ NA_character_,
+      chal_player_id == batter_id    ~ "batter",
+      chal_player_id == pitcher_id   ~ "pitcher",
+      chal_team_id   == fld_team_id  ~ "catcher",
+      TRUE                           ~ "unknown"
+    ),
+    challenger_side = case_when(
+      !challenged                   ~ NA_character_,
+      chal_team_id == bat_team_id   ~ "offense",
+      chal_team_id == fld_team_id   ~ "defense",
+      TRUE                          ~ "unknown"
+    )
+  )
+```
+
+# 9. Challenges remaining
+
+How many challenges a team has left almost certainly shapes whether it uses one. A catcher with two in his pocket in the third inning behaves differently than one with his last challenge in the eighth.
+
+Under the 2026 rules each team starts with two challenges and keeps any challenge it wins. So a team's remaining count is two minus its failed challenges so far.
+
+I compute it the same way as the outs: sort the called pitches in game order, keep a running total of each team's failures with `cumsum()`, and `lag()` it so each pitch only sees failures that happened before it. Note that a team challenges both while batting (the hitter) and while fielding (the catcher or pitcher), so the running count follows the team across both halves of every inning.
+
+One caveat to verify against the official rules: extra innings may grant additional challenges. I flag extra inning pitches so I can handle them separately once I confirm the rule.
+
+```{r remaining}
+called <- called |>
+  arrange(game_pk, ab_index, event_index) |>
+  group_by(game_pk) |>
+  mutate(
+    failed       = coalesce(challenged & !overturned, FALSE),
+    home_failed  = lag(cumsum(failed & chal_team_id == home_id), default = 0L),
+    away_failed  = lag(cumsum(failed & chal_team_id == away_id), default = 0L)
+  ) |>
+  ungroup() |>
+  mutate(
+    # cumsum over logicals with NA team ids: treat NA as no failure
+    home_failed = coalesce(home_failed, 0L),
+    away_failed = coalesce(away_failed, 0L),
+    bat_chal_left = pmax(2L - if_else(half == "bottom", home_failed, away_failed), 0L),
+    fld_chal_left = pmax(2L - if_else(half == "bottom", away_failed, home_failed), 0L),
+    extra_innings = inning > 9
+  )
+```
+
+# 10. Location features: distance from the zone edge
+
+The single most important predictor of an overturn is almost certainly how close the pitch was to the edge of the zone. A pitch three inches off the plate called a strike is an easy win. A pitch a quarter inch off is a coin flip.
+
+The coordinates work like this:
+
+1. `px` is horizontal position in feet, with 0 at the center of the plate. The plate is 17 inches wide, so the edges sit at plus or minus 8.5 inches, which is about 0.708 feet.
+2. `pz` is height in feet above the ground.
+3. `sz_top` and `sz_bot` are this batter's strike zone top and bottom in feet. They change from hitter to hitter, which is why I use them instead of one fixed zone.
+
+For each direction I compute a signed distance in inches: positive means outside the zone, negative means inside. The overall `edge_dist_in` takes the larger of the two. That works because a pitch is outside the zone if it is outside in either direction, and if it is inside, its closest edge is the one with the smaller inside margin.
+
+These distances use the center of the ball. A pitch counts as a strike when any part of the ball touches the zone, and a baseball's radius is about 1.45 inches, so the real boundary sits about 1.45 inches outside my edge. The first full run confirmed it: about 25% of called strikes had their center outside my edge, but only about 9% did once I allowed for the ball's radius. So I add a second version, `edge_dist_ball_in`, that subtracts the radius. Above zero means the whole ball missed the zone.
+
+Raw distance has one more problem for modeling challenges: the sign means different things for different challengers. A batter challenging a called strike wants the pitch far outside (a big positive number). A catcher challenging a called ball wants it inside (a negative number). Mixing them would blur the relationship. So I build `case_strength_in`: how many inches the pitch sat on the challenger's side of the boundary. Positive always means the challenger had a case, and bigger means a stronger one. This will likely be the single most important feature in the model.
+
+```{r location}
+plate_half_ft <- (17 / 2) / 12   # 8.5 inches in feet
+
+called <- called |>
+  mutate(
+    dist_x_in = (abs(px) - plate_half_ft) * 12,
+    dist_z_in = pmax(pz - sz_top, sz_bot - pz) * 12,
+    edge_dist_in = pmax(dist_x_in, dist_z_in),
+    in_zone_geom = edge_dist_in <= 0,
+
+    # Allow for the ball's radius: above zero means the whole ball missed
+    edge_dist_ball_in = edge_dist_in - 1.45,
+
+    # Inches on the challenger's side of the boundary (positive = he had a case).
+    # Defined for every called pitch: "if someone challenged this call, how strong a case would it be?"
+    case_strength_in = if_else(original_call == "strike", edge_dist_ball_in, -edge_dist_ball_in),
+
+    # Which edge is closest? Helpful for "top of zone" vs "corner" questions later
+    nearest_edge = case_when(
+      dist_x_in >= dist_z_in ~ "side",
+      pz > (sz_top + sz_bot) / 2 ~ "top",
+      TRUE ~ "bottom"
+    ),
+
+    # Game situation in plain terms
+    score_diff_bat = if_else(half == "bottom", home_score - away_score, away_score - home_score),
+    count_str = paste0(balls, "-", strikes),
+    runners_on = on_1b + on_2b + on_3b
+  )
+```
+
+# 11. Batter strike zone judgment
+
+This section builds a second, separate product: a strike zone judgment score for every batter. It answers a question the ABS data alone cannot. Some hitters simply see the zone better than others, and I want to know whether those hitters also win more of their challenges.
+
+I score batters on three measures:
+
+1. Walk rate (BB%): walks divided by plate appearances. How often a hitter's patience turns into a free base.
+2. Walk to strikeout ratio (BB/K): walks divided by strikeouts. Rewards hitters who walk a lot and also rarely strike out.
+3. Z-Swing minus O-Swing: the swing rate on pitches in the zone minus the swing rate on pitches outside it. This is the purest of the three, because it measures the decisions themselves, pitch by pitch, rather than the outcome of a whole plate appearance. A hitter who swings at 70% of strikes and 25% of balls scores 45 points. A free swinger who chases everything might score 30.
+
+This section has to use the full `pitches` table, not `called`, because swings are exactly the pitches I removed in Step 7. That is a good example of why I kept the unfiltered table around.
+
+## Defining swings and plate appearances
+
+Rather than typing out lists of codes by hand (and risking a typo or a missed rare code), I pull MLB's own definitions. `mlb_pitch_codes()` returns every pitch result code with a `swing_status` flag. `mlb_event_types()` returns every event with a `plate_appearance` flag, which correctly excludes things like stolen bases and pickoffs that end an inning in the middle of an at bat.
+
+```{r lookups}
+swing_codes <- mlb_pitch_codes() |>
+  filter(swing_status) |>
+  pull(pitch_code)
+
+pa_events <- mlb_event_types() |>
+  filter(plate_appearance) |>
+  pull(event_code)
+
+swing_codes
+```
+
+## Swing decisions: Z-Swing and O-Swing
+
+For "in the zone," I use MLB's `mlb_zone` field: zones 1 through 9 are the strike zone, and 11 through 14 are outside it. This is the same zone Baseball Savant uses for its swing rates, which gives me a free accuracy check. My numbers should land very close to a batter's Savant page.
+
+```{r swing-rates}
+swing_rates <- pitches |>
+  filter(is_pitch, !is.na(mlb_zone)) |>
+  mutate(
+    swung   = call_code %in% swing_codes,
+    in_zone = mlb_zone %in% 1:9
+  ) |>
+  group_by(batter_id) |>
+  summarise(
+    pitches_seen = n(),
+    z_swing = mean(swung[in_zone]),
+    o_swing = mean(swung[!in_zone]),
+    .groups = "drop"
+  ) |>
+  mutate(z_minus_o = z_swing - o_swing)
+```
+
+The bracket inside `mean()` is a compact filter. `swung[in_zone]` keeps only the swing flags for in-zone pitches, and the mean of TRUE/FALSE values is the share that are TRUE. So `mean(swung[in_zone])` reads as "the share of in-zone pitches he swung at."
+
+## Plate appearance outcomes: BB% and BB/K
+
+Each at bat appears once per pitch in my table, so I first collapse to one row per plate appearance with `distinct()`. Then I count.
+
+I exclude intentional walks from the walk count. An intentional walk says something about the hitter's reputation, but nothing about his judgment, since he never has to make a decision. I drop those plate appearances from the denominator as well, so they do not drag his rate down.
+
+```{r pa-rates}
+pa_rates <- pitches |>
+  distinct(game_pk, ab_index, batter_id, batter_name, pa_event) |>
+  filter(pa_event %in% pa_events, pa_event != "intent_walk") |>
+  group_by(batter_id, batter_name) |>
+  summarise(
+    pa = n(),
+    bb = sum(pa_event == "walk"),
+    so = sum(pa_event %in% c("strikeout", "strike_out",
+                             "strikeout_double_play", "strikeout_triple_play")),
+    .groups = "drop"
+  ) |>
+  mutate(
+    bb_pct = bb / pa,
+    bb_k   = bb / pmax(so, 1)   # avoids dividing by zero for a hitter with no strikeouts
+  )
+```
+
+## Combining the three into one score
+
+The three measures live on different scales. BB% might range from 3% to 18%, BB/K from 0.15 to 1.2, and Z minus O from 25 to 50 points. Averaging them raw would let whichever one has the biggest numbers dominate.
+
+The standard fix is a z-score: for each measure, subtract the league average and divide by the standard deviation. Now every measure says the same thing in the same units: "how many standard deviations above or below average is this hitter?" A z-score of +1.5 in BB% and +1.5 in Z minus O mean equally impressive performances.
+
+I only score hitters with enough plate appearances to trust the rates. A hitter who walks twice in 10 trips has a 20% walk rate that means very little. 300 plate appearances is a common bar for a full season. When only a small test set of games is loaded, I drop the bar so I still see output. I decide that from how many games are actually in the data rather than from `test_mode`, because Step 4 reads every saved game file no matter what `test_mode` says.
+
+The minimum matters for more than just the final list. The z-scores compare each hitter to the average of the group being scored, so letting in 400 part time players with tiny samples would also distort the scores of the regulars.
+
+Finally, I turn the combined score into a percentile (0 to 100), which is easier to explain to a front office audience than a z-score.
+
+```{r discipline-score}
+min_pa <- if (n_distinct(pitches$game_pk) < 500) 1 else 300
+
+batter_discipline <- pa_rates |>
+  inner_join(swing_rates, by = "batter_id") |>
+  filter(pa >= min_pa) |>
+  mutate(
+    z_bb_pct    = as.numeric(scale(bb_pct)),
+    z_bb_k      = as.numeric(scale(bb_k)),
+    z_z_minus_o = as.numeric(scale(z_minus_o)),
+    discipline_score = (z_bb_pct + z_bb_k + z_z_minus_o) / 3,
+    discipline_pctile = round(100 * percent_rank(discipline_score))
+  ) |>
+  arrange(desc(discipline_score))
+
+batter_discipline |>
+  select(batter_name, pa, bb_pct, bb_k, z_swing, o_swing, z_minus_o,
+         discipline_score, discipline_pctile) |>
+  head(15)
+```
+
+One design choice worth knowing about before I present this: BB% and BB/K both have walks in the numerator, so they move together. Equal weights effectively count walks twice and swing decisions once. That is a defensible choice, since walks are the payoff of discipline, but I could also weight Z minus O at one half and the two walk measures at one quarter each. Run `cor()` on the three z-scores later. If BB% and BB/K correlate above about 0.8, I will mention the overlap on my limitations slide.
+
+## Linking judgment to challenges
+
+Now the payoff. I attach each challenging batter's discipline score to his challenges. This sets up one of my smaller questions: do hitters with better strike zone judgment win more ABS challenges, or is challenge success its own separate skill?
+
+```{r link-discipline}
+called <- called |>
+  left_join(
+    batter_discipline |> select(batter_id, discipline_score, discipline_pctile),
+    by = "batter_id"
+  )
+
+called |>
+  filter(challenged, challenger_role == "batter", !is.na(discipline_score)) |>
+  mutate(judgment_tier = ntile(discipline_score, 3)) |>
+  group_by(judgment_tier) |>
+  summarise(challenges = n(), overturn_rate = mean(overturned))
+```
+
+Tier 3 is the best third of hitters by judgment. If its overturn rate is clearly higher than tier 1's, that is evidence the skills are connected. This is just a first look; the modeling notebook will test it properly by controlling for pitch location.
+
+# 12. Sanity checks
+
+Never trust a cleaned dataset until you have tried to break it. Each check below tests something I know must be true. If one fails, there is a bug upstream.
+
+Check one: reproduce the game I inspected by hand. Padres at Royals, July 18 (`game_pk` 824088), had three ABS challenges: Freddy Fermin lost one on Isaac Collins in the 2nd, and Carter Jensen won two (Fernando Tatis Jr. in the 3rd, Gavin Sheets in the 8th). This only works once the full season is pulled, or if that game falls inside my test set.
+
+```{r check-known-game}
+called |>
+  filter(game_pk == 824088, challenged) |>
+  select(inning, half, batter_name, chal_player_name, challenger_role,
+         original_call, final_call, overturned, edge_dist_in)
+```
+
+Check two: the direction of every challenge must make sense. A batter only challenges a called strike (he wants a ball). A catcher or pitcher only challenges a called ball. Any row that breaks this pattern points to a labeling error.
+
+```{r check-direction}
+called |>
+  filter(challenged) |>
+  count(challenger_side, original_call)
+```
+
+Check three: the overall numbers. Compare the total challenges and overturn rate here against the team summary on the Baseball Savant ABS leaderboard. They should match closely. Small differences can come from postponed or suspended games.
+
+```{r check-totals}
+called |>
+  filter(challenged) |>
+  summarise(
+    challenges    = n(),
+    overturns     = sum(overturned),
+    overturn_rate = mean(overturned),
+    unknown_role  = sum(challenger_role == "unknown")
+  )
+```
+
+Check four: missing locations. A handful of pitches lack tracking data. I need to know how many, because a model cannot use a pitch with no location.
+
+```{r check-missing}
+called |>
+  summarise(
+    missing_location = sum(is.na(px) | is.na(pz)),
+    missing_zone     = sum(is.na(sz_top) | is.na(sz_bot))
+  )
+```
+
+# 13. Save the clean tables
+
+I save each table twice. The `.rds` version keeps R's data types exactly (logicals stay logical, integers stay integers), so it is what the modeling notebook will load. The `.csv` version is for the submission zip, since the instructor may not use R.
+
+I also drop the helper columns that only existed to build other columns, and the rows with no location data.
+
+```{r save}
+called_pitches <- called |>
+  filter(!is.na(px), !is.na(pz), !is.na(sz_top), !is.na(sz_bot)) |>
+  select(
+    game_pk, game_date, ab_index, event_index, pitch_number, play_id,
+    inning, half, extra_innings, outs, balls, strikes, count_str,
+    on_1b, on_2b, on_3b, runners_on, home_score, away_score, score_diff_bat,
+    batter_id, batter_name, bat_side, pitcher_id, pitcher_name, pitch_hand,
+    pitch_type, velo, pfx_x, pfx_z,
+    px, pz, sz_top, sz_bot, mlb_zone,
+    dist_x_in, dist_z_in, edge_dist_in, in_zone_geom, nearest_edge,
+    edge_dist_ball_in, case_strength_in,
+    final_call, original_call,
+    bat_team_id, fld_team_id, bat_chal_left, fld_chal_left,
+    challenged, overturned, challenger_role, challenger_side, challenge_source,
+    chal_player_id, chal_player_name,
+    discipline_score, discipline_pctile
+  )
+
+abs_challenges <- called_pitches |> filter(challenged)
+
+saveRDS(called_pitches,    file.path(out_dir, "called_pitches_2026.rds"))
+saveRDS(abs_challenges,    file.path(out_dir, "abs_challenges_2026.rds"))
+saveRDS(batter_discipline, file.path(out_dir, "batter_discipline_2026.rds"))
+write_csv(called_pitches,    file.path(out_dir, "called_pitches_2026.csv"))
+write_csv(abs_challenges,    file.path(out_dir, "abs_challenges_2026.csv"))
+write_csv(batter_discipline, file.path(out_dir, "batter_discipline_2026.csv"))
+
+c(called_pitches    = nrow(called_pitches),
+  abs_challenges    = nrow(abs_challenges),
+  batter_discipline = nrow(batter_discipline))
+```
+
+Two more tables support Part 2. Run expectancy has to be estimated from every event in every inning (swings, balls in play, stolen bases), not just called pitches, so I save a slim version of the full `pitches` table. I also save the schedule so later notebooks can turn team IDs into team names. These are only saved as `.rds`, since they are working files rather than deliverables.
+
+```{r save-support}
+all_events <- pitches |>
+  select(game_pk, ab_index, event_index, is_pitch, call_code, pa_event,
+         inning, half, outs, ab_outs_end, balls, strikes,
+         on_1b, on_2b, on_3b, home_score, away_score,
+         ab_home_score_end, ab_away_score_end, batter_id)
+
+saveRDS(all_events, file.path(out_dir, "all_events_2026.rds"))
+saveRDS(games,      file.path(out_dir, "games_2026.rds"))
+```
+
+# What comes next
+
+With clean data saved, Part 2 is exploratory data analysis: where challenges happen, how overturn rates change with distance from the edge, and how batters, catchers, and pitchers compare. That is also where my five ggplot visuals will come from.

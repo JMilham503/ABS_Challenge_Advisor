@@ -1,0 +1,636 @@
+---
+title: "ABS Challenge Project, Part 3: Predicting ABS Calls and Valuing Every Decision"
+author: "Jacob Milham"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+# The big picture
+
+Part 2 told me what a call is worth. Part 3 answers the other half: how likely is a challenge to win? Put them together and I can say, for any called pitch in 2026, whether challenging it was the smart move.
+
+The notebook has two layers.
+
+1. The machine learning layer. I train four models, from simplest to most complex, to predict what the ABS system will say about a pitch. I compare them on data they have never seen and keep the best one.
+2. The decision layer. I combine the model's probability with the run swing from Part 2 and the value of the challenge you risk losing. That gives an expected value for every possible challenge, and from there, grades for teams and players.
+
+## What exactly am I predicting?
+
+There is a choice to make here, and it matters. I could predict `overturned` directly. Instead, I predict `abs_strike`: did the ABS system say this pitch was a strike?
+
+The two are directly linked. If the umpire called a ball, a challenge wins exactly when ABS says strike. If the umpire called a strike, a challenge wins exactly when ABS says ball. So once I know the chance ABS says strike, I know the chance any challenge would win.
+
+Predicting the ABS verdict is cleaner for two reasons:
+
+1. It is pure physics. The ABS verdict depends only on where the ball crossed the plate, not on who challenged, the count, or the score. That means a model trained on challenged pitches can be fairly applied to every called pitch, which is exactly what I need to find the challenges that should have happened but did not.
+2. It keeps the model honest. If I gave the model the count or the challenger, it might find patterns that have nothing to do with the strike zone (like catchers challenging more carefully than hitters) and confuse them with the zone itself. Those questions are interesting, but they belong in the decision layer, not in the zone model.
+
+For challenged pitches, the ABS verdict is simply the final call, since the challenge replaced the umpire's call with the ABS call.
+
+# 1. Setup
+
+```{r packages}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(splines)       # ns() natural splines for the logistic model
+library(randomForest)  # Model 3
+library(gbm)           # Model 4
+# If either model package is missing: install.packages(c("randomForest", "gbm"))
+
+proj_dir <- "."   # the repository root; open the .Rproj so this is the working directory
+out_dir  <- file.path(proj_dir, "data")
+
+called <- readRDS(file.path(out_dir, "called_pitches_rv_2026.rds"))
+games  <- readRDS(file.path(out_dir, "games_2026.rds"))
+```
+
+# 2. Features
+
+Part 1 measured every pitch's distance from the nearest zone edge. That turned out to be a little too blunt. When I looked at challenged pitches edge by edge, the real ABS boundary sat in a different place on each one: roughly 1.3 inches beyond the side of the plate, 2.2 inches above the top of the zone, but only 0.4 inches below the bottom. One likely explanation is that the tracking data measures the pitch at the front of the plate, while the zone is judged a few inches later at the middle of the plate, after the pitch has dropped a little more. That would push the effective top edge up and the bottom edge up by similar amounts. Confirm the measurement point against MLB's published ABS rules before presenting that explanation.
+
+Either way, it tells me what the models need: a separate distance for each edge, so they can learn each boundary on its own.
+
+1. `side_d`: inches outside the edge of the plate (negative means over the plate).
+2. `top_d`: inches above the top of the zone.
+3. `bot_d`: inches below the bottom of the zone.
+
+I also add pitch traits that could affect how far a pitch drops between the front and middle of the plate (velocity, vertical movement, pitch type), plus the batter's zone height.
+
+```{r features}
+prep_features <- function(d) {
+  d |>
+    mutate(
+      side_d    = (abs(px) - 17 / 24) * 12,
+      top_d     = (pz - sz_top) * 12,
+      bot_d     = (sz_bot - pz) * 12,
+      pz_rel    = (pz - (sz_top + sz_bot) / 2) * 12,
+      sz_height = (sz_top - sz_bot) * 12,
+      pitch_group = factor(case_when(
+        pitch_type %in% c("FF", "SI", "FC")                    ~ "fastball",
+        pitch_type %in% c("SL", "ST", "CU", "KC", "SV", "CS")  ~ "breaking",
+        TRUE                                                   ~ "offspeed"
+      ), levels = c("fastball", "breaking", "offspeed")),
+      bat_side   = factor(bat_side,   levels = c("L", "R")),
+      pitch_hand = factor(pitch_hand, levels = c("L", "R"))
+    )
+}
+
+called <- prep_features(called)
+
+challenges <- called |>
+  filter(challenged) |>
+  mutate(abs_strike = as.integer(final_call == "strike"))
+
+nrow(challenges)
+```
+
+# 3. Train and test split
+
+To judge a model fairly, I have to test it on pitches it never saw while learning. Otherwise a flexible model can simply memorize the training data and look brilliant.
+
+I split by date rather than at random: train on March through July, test on August and September. That mirrors how a team would actually use this. You learn from the season so far, then make calls in games that have not happened yet. A time split also catches any drift, like the system being tuned during the season, that a random split would hide.
+
+```{r split}
+train <- challenges |> filter(game_date <  "2026-08-01")
+test  <- challenges |> filter(game_date >= "2026-08-01")
+
+c(train = nrow(train), test = nrow(test))
+```
+
+## How I score the models
+
+I use four measures, because each one catches a different kind of failure.
+
+1. Log loss. Punishes confident wrong answers heavily. Saying 99% on a pitch that goes the other way costs far more than saying 60%. Lower is better. This is my main yardstick, because Part 3 multiplies the probability by a run value, so the probabilities themselves need to be right, not just the yes or no.
+2. Brier score. The average squared gap between the predicted probability and what happened. Lower is better.
+3. AUC. If you pick one ABS strike and one ABS ball at random, how often does the model rank the strike higher? 0.5 is a coin flip, 1.0 is perfect.
+4. Accuracy. The share of pitches where the model's more likely answer was right. Easiest to explain, least informative.
+
+AUC is computed here with a short formula rather than an extra package. It uses the fact that AUC equals the chance a random positive outranks a random negative, which can be counted with ranks.
+
+```{r metrics}
+auc_calc <- function(y, p) {
+  r  <- rank(p)
+  n1 <- sum(y == 1)
+  n0 <- sum(y == 0)
+  (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}
+
+score_model <- function(y, p) {
+  p <- pmin(pmax(p, 1e-4), 1 - 1e-4)   # keeps log() finite
+  c(log_loss = -mean(y * log(p) + (1 - y) * log(1 - p)),
+    brier    = mean((p - y)^2),
+    auc      = auc_calc(y, p),
+    accuracy = mean((p > 0.5) == y))
+}
+```
+
+# 4. Model 1: Baseline logistic regression
+
+The baseline uses only the single distance from Part 1 (`edge_dist_ball_in`). It represents "what my basic geometry already knows." Every other model has to beat this to justify itself.
+
+Logistic regression (ISLR Chapter 4) predicts a probability by passing a straight line through the S shaped logistic curve. Here the line has one input: distance from the zone.
+
+```{r model1}
+m1 <- glm(abs_strike ~ edge_dist_ball_in, data = train, family = binomial)
+
+p1_train <- predict(m1, train, type = "response")
+p1_test  <- predict(m1, test,  type = "response")
+```
+
+# 5. Model 2: Edge specific logistic regression
+
+Same method, better inputs. Now each edge gets its own distance, and each distance enters through a natural spline (ISLR Chapter 7). A spline lets the effect bend instead of forcing a straight line. That matters because the chance of a strike changes fast right at the boundary and barely at all once a pitch is a foot outside.
+
+I also let vertical movement (`pfx_z`) adjust the top and bottom edges, testing the idea that pitches with more drop behave differently there.
+
+R may print a warning that "fitted probabilities numerically 0 or 1 occurred." That is not an error. It means some pitches are so far from the zone that the model is certain about them, which is exactly right for a pitch two feet outside.
+
+```{r model2}
+m2 <- glm(abs_strike ~ ns(side_d, 4) + ns(top_d, 4) + ns(bot_d, 4) +
+            top_d:pfx_z + bot_d:pfx_z + pitch_group,
+          data = train, family = binomial)
+
+p2_train <- predict(m2, train, type = "response")
+p2_test  <- predict(m2, test,  type = "response")
+```
+
+# 6. Model 3: Random forest
+
+A random forest (ISLR Chapter 8) grows hundreds of decision trees. Each tree sees a random sample of the pitches and, at each split, a random subset of the features. Their votes are averaged. The randomness keeps the trees from all making the same mistakes, which is why the average beats any single tree.
+
+Trees are good at something logistic regression struggles with: interactions. A pitch at the corner is judged by two edges at once, and a tree can learn "if it is a little high and a little outside, then..." without me spelling it out.
+
+A random forest also gives a built in honesty check called out of bag (OOB) error. Each tree skips about a third of the training pitches, so I can score every training pitch using only the trees that never saw it.
+
+```{r model3}
+tree_formula <- abs_strike ~ side_d + top_d + bot_d + px + pz_rel +
+  pfx_x + pfx_z + velo + pitch_group + bat_side + pitch_hand + sz_height
+
+set.seed(608)
+m3 <- randomForest(update(tree_formula, factor(.) ~ .), data = train,
+                   ntree = 500, importance = TRUE)
+
+p3_train <- predict(m3, train, type = "prob")[, "1"]
+p3_oob   <- predict(m3, type = "prob")[, "1"]   # out of bag
+p3_test  <- predict(m3, test, type = "prob")[, "1"]
+```
+
+# 7. Model 4: Gradient boosting
+
+Boosting (ISLR Chapter 8) also combines many trees, but builds them one at a time. Each new small tree focuses on the mistakes the previous trees still make. The `shrinkage` setting (the learning rate) makes each tree's contribution small, so the model creeps toward a good answer instead of overreacting.
+
+The key question with boosting is how many trees to use. Too few and it has not learned enough. Too many and it starts memorizing noise. I let 5 fold cross validation pick the number. The model is fit five times, each time holding out a different fifth of the training data, and I choose the number of trees with the best held out performance.
+
+```{r model4}
+set.seed(608)
+m4 <- gbm(tree_formula, data = train, distribution = "bernoulli",
+          n.trees = 6000, interaction.depth = 3, shrinkage = 0.02,
+          cv.folds = 5, verbose = FALSE)
+
+best_trees <- gbm.perf(m4, method = "cv", plot.it = FALSE)
+best_trees
+
+p4_train <- predict(m4, train, n.trees = best_trees, type = "response")
+p4_test  <- predict(m4, test,  n.trees = best_trees, type = "response")
+```
+
+If `best_trees` equals 6000, the model was still improving when it ran out of trees. Raise `n.trees` and rerun.
+
+# 8. Comparing the models
+
+Here is the head to head. Read the test rows first, since those are what matter.
+
+```{r compare}
+results <- rbind(
+  "1 Baseline logistic (train)" = score_model(train$abs_strike, p1_train),
+  "1 Baseline logistic (test)"  = score_model(test$abs_strike,  p1_test),
+  "2 Edge logistic (train)"     = score_model(train$abs_strike, p2_train),
+  "2 Edge logistic (test)"      = score_model(test$abs_strike,  p2_test),
+  "3 Random forest (train)"     = score_model(train$abs_strike, p3_train),
+  "3 Random forest (OOB)"       = score_model(train$abs_strike, p3_oob),
+  "3 Random forest (test)"      = score_model(test$abs_strike,  p3_test),
+  "4 Boosting (train)"          = score_model(train$abs_strike, p4_train),
+  "4 Boosting (test)"           = score_model(test$abs_strike,  p4_test)
+)
+round(results, 4)
+```
+
+Three things to look for:
+
+1. The jump from Model 1 to Model 2 shows how much the edge specific distances matter.
+2. The random forest's training row will look nearly perfect. That is memorization, not skill, and it is why I never judge a model on training data. Its OOB and test rows tell the truth, and they should be close to each other.
+3. If the test scores for Models 3 and 4 are close, the extra complexity of boosting is buying little.
+
+## Picking the winner
+
+I choose the model with the lowest test log loss, since calibrated probabilities are what the decision layer needs.
+
+```{r pick}
+test_rows <- results[grepl("\\(test\\)", rownames(results)), ]
+best_name <- rownames(test_rows)[which.min(test_rows[, "log_loss"])]
+best_name
+```
+
+## Calibration: do the probabilities mean what they say?
+
+A model can rank pitches well and still be overconfident. A calibration check groups test pitches by predicted probability and compares each group's average prediction with how often ABS actually said strike. A well calibrated model sits on the diagonal line: when it says 70%, ABS says strike about 70% of the time.
+
+I group into fixed bins 10 percentage points wide (0 to 10%, 10 to 20%, and so on) rather than ten equal sized groups. Most pitches get predictions near 0% or 100%, so equal sized groups would pile up at the ends and leave the middle, where calibration matters most, nearly empty. Bins with fewer than 20 pitches are dropped as too noisy to read.
+
+```{r calibration}
+calib <- bind_rows(
+  tibble(model = "1 Baseline logistic", p = p1_test, y = test$abs_strike),
+  tibble(model = "2 Edge logistic",     p = p2_test, y = test$abs_strike),
+  tibble(model = "3 Random forest",     p = p3_test, y = test$abs_strike),
+  tibble(model = "4 Boosting",          p = p4_test, y = test$abs_strike)
+) |>
+  mutate(bin = cut(p, breaks = seq(0, 1, by = 0.1), include.lowest = TRUE)) |>
+  group_by(model, bin) |>
+  summarise(predicted = mean(p), actual = mean(y), n = n(), .groups = "drop") |>
+  filter(n >= 20)
+
+ggplot(calib, aes(predicted, actual)) +
+  geom_abline(linetype = "dashed", color = "grey50") +
+  geom_line(color = "#004687", linewidth = 0.8) +
+  geom_point(color = "#004687", size = 2) +
+  facet_wrap(~ model) +
+  coord_equal() +
+  labs(title = "Do predicted probabilities match what ABS actually called?",
+       subtitle = "Test set (Aug to Sep 2026), pitches grouped into 10 point bins of predicted probability",
+       x = "Predicted chance ABS calls a strike", y = "Actual share called strikes") +
+  theme_minimal(base_size = 12)
+```
+
+## What the models learned
+
+The random forest's variable importance measures how much accuracy drops when each feature is scrambled. A big drop means the model leaned on that feature.
+
+```{r importance}
+imp <- importance(m3, type = 1) |>
+  as.data.frame() |>
+  tibble::rownames_to_column("feature") |>
+  rename(importance = MeanDecreaseAccuracy) |>
+  arrange(importance)
+
+ggplot(imp, aes(importance, factor(feature, levels = feature))) +
+  geom_col(fill = "#004687") +
+  labs(title = "Distance from each edge drives the ABS call",
+       subtitle = "Random forest variable importance (mean decrease in accuracy)",
+       x = "Importance", y = NULL) +
+  theme_minimal(base_size = 12)
+```
+
+The three edge distances should lead, since location is what ABS measures. Anything else with real importance is worth a sentence in my presentation, since it hints at how the zone is measured in practice.
+
+## Where is the real boundary?
+
+The edge logistic model lets me draw the boundary in inches. For each edge, I plot the predicted chance of a strike as the pitch moves away from that edge, holding the other two distances comfortably inside the zone. The point where each curve crosses 50% is the effective ABS edge.
+
+```{r boundary}
+grid_d <- seq(-4, 5, by = 0.05)
+inside <- -6   # six inches inside the other two edges
+
+boundary_grid <- bind_rows(
+  tibble(edge = "Side of plate", d = grid_d, side_d = grid_d, top_d = inside, bot_d = inside),
+  tibble(edge = "Top of zone",   d = grid_d, side_d = inside, top_d = grid_d, bot_d = inside),
+  tibble(edge = "Bottom of zone", d = grid_d, side_d = inside, top_d = inside, bot_d = grid_d)
+) |>
+  mutate(pfx_z = median(train$pfx_z, na.rm = TRUE),
+         pitch_group = factor("fastball", levels = levels(train$pitch_group)))
+
+boundary_grid$p_strike <- predict(m2, boundary_grid, type = "response")
+
+crossings <- boundary_grid |>
+  group_by(edge) |>
+  slice_min(abs(p_strike - 0.5), n = 1) |>
+  select(edge, inches_beyond_edge = d)
+crossings
+
+ggplot(boundary_grid, aes(d, p_strike, color = edge)) +
+  geom_hline(yintercept = 0.5, linetype = "dashed", color = "grey60") +
+  geom_vline(xintercept = 0, color = "grey30") +
+  geom_line(linewidth = 1.1) +
+  scale_color_manual(values = c("#004687", "#BD9B60", "#7BB2DD")) +
+  labs(title = "The ABS zone is not where the zone lines say it is",
+       subtitle = "Predicted chance of an ABS strike as a fastball moves past each edge (0 = the listed edge)",
+       x = "Inches beyond the listed edge (negative = inside)", y = "Chance ABS calls a strike",
+       color = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top")
+```
+
+# 9. Refit the winner on the full season
+
+The test set has done its job: it picked the model and told me how accurate it is. For scoring every pitch of 2026, I now refit the winning model on all challenges, March through September, using the same settings. More data means a slightly better model, and the honest accuracy estimate still comes from Section 8.
+
+```{r refit}
+all_ch <- challenges
+
+if (grepl("^4", best_name)) {
+  set.seed(608)
+  final_model <- gbm(tree_formula, data = all_ch, distribution = "bernoulli",
+                     n.trees = best_trees, interaction.depth = 3, shrinkage = 0.02,
+                     verbose = FALSE)
+  predict_strike <- function(d) predict(final_model, d, n.trees = best_trees, type = "response")
+} else if (grepl("^3", best_name)) {
+  set.seed(608)
+  final_model <- randomForest(update(tree_formula, factor(.) ~ .), data = all_ch, ntree = 500)
+  predict_strike <- function(d) predict(final_model, d, type = "prob")[, "1"]
+} else if (grepl("^2", best_name)) {
+  final_model <- update(m2, data = all_ch)
+  predict_strike <- function(d) predict(final_model, d, type = "response")
+} else {
+  final_model <- update(m1, data = all_ch)
+  predict_strike <- function(d) predict(final_model, d, type = "response")
+}
+```
+
+Now I score every called pitch of the season. Remember the link from the start: if the umpire called a ball, a challenge wins when ABS says strike; if the umpire called a strike, it wins when ABS says ball.
+
+```{r score-all}
+called$p_abs_strike <- predict_strike(called)
+
+called <- called |>
+  mutate(p_win = if_else(original_call == "ball", p_abs_strike, 1 - p_abs_strike))
+
+# How many called pitches were likely wrong? (more than a 50% chance a challenge would win)
+called |>
+  summarise(called_pitches = n(),
+            likely_wrong   = sum(p_win > 0.5),
+            share_wrong    = mean(p_win > 0.5))
+```
+
+# 10. The cost of losing a challenge
+
+A challenge you win costs nothing, since you keep it. A challenge you lose is gone, and with it the chance to use it later on a bigger moment. To weigh a challenge properly, I need a number for that lost option.
+
+I estimate it from what teams actually did. For every team, game, and inning, I record how many challenges the team had left at the start of the inning and how many runs it went on to gain from challenges the rest of the game. Then I compare:
+
+1. The value of having a second challenge is the extra future runs teams gained with 2 left compared with 1 left, at the same inning.
+2. The value of the last challenge is the extra future runs with 1 left compared with 0 left.
+
+Both should shrink as the game goes on, since fewer chances remain to use them. This is a simple, data driven estimate. Its main weakness is selection: teams that burned a challenge early may differ from teams that did not, which goes on the limitations slide.
+
+```{r option-value}
+# Remaining challenges for each team at the start of each inning (first called pitch of the inning)
+inning_start <- called |>
+  filter(inning <= 9) |>
+  arrange(game_pk, ab_index, event_index) |>
+  group_by(game_pk, inning) |>
+  slice(1) |>
+  ungroup()
+
+team_innings <- bind_rows(
+  inning_start |> transmute(game_pk, inning,
+                            team_id = if_else(half == "top", fld_team_id, bat_team_id),
+                            chal_left = if_else(half == "top", fld_chal_left, bat_chal_left)),
+  inning_start |> transmute(game_pk, inning,
+                            team_id = if_else(half == "top", bat_team_id, fld_team_id),
+                            chal_left = if_else(half == "top", bat_chal_left, fld_chal_left))
+)
+
+# Runs each team gained from challenges, by inning
+team_chal_runs <- called |>
+  filter(challenged) |>
+  mutate(team_id = if_else(challenger_side == "offense", bat_team_id, fld_team_id)) |>
+  group_by(game_pk, team_id, inning) |>
+  summarise(runs = sum(challenge_runs), .groups = "drop")
+
+# Future runs from challenges, from the start of each inning to the end of the game
+future <- team_innings |>
+  left_join(team_chal_runs |> rename(chal_inning = inning),
+            by = c("game_pk", "team_id"), relationship = "many-to-many") |>
+  group_by(game_pk, team_id, inning, chal_left) |>
+  summarise(future_runs = sum(runs[!is.na(chal_inning) & chal_inning >= inning]),
+            .groups = "drop")
+
+future_table <- future |>
+  group_by(inning, chal_left) |>
+  summarise(n = n(), future_runs = mean(future_runs), .groups = "drop")
+
+option_value <- future_table |>
+  select(inning, chal_left, future_runs) |>
+  pivot_wider(names_from = chal_left, values_from = future_runs, names_prefix = "left_") |>
+  arrange(inning) |>
+  mutate(
+    left_0 = coalesce(left_0, 0),
+    value_second = pmax(left_2 - left_1, 0),   # cost of losing one when you have 2
+    value_last   = pmax(left_1 - left_0, 0)    # cost of losing your last one
+  ) |>
+  # No team starts the 1st inning with fewer than 2 challenges, so inning 1 has
+  # no comparison group. I borrow inning 2's values, a slight underestimate.
+  fill(value_second, value_last, .direction = "up")
+
+option_value
+```
+
+Two patterns should jump out. Both values shrink inning by inning, since fewer chances remain to use a saved challenge. And the last challenge is worth more than the second one, since losing your last means losing the ability to challenge at all, while losing your second still leaves one in hand.
+
+# 11. Expected value of every possible challenge
+
+Now the decision math. For any called pitch, the team that the call hurt could challenge. If it wins, it gains the run swing. If it loses, it pays the cost from Section 10. So:
+
+expected value = P(win) × run swing − P(lose) × cost
+
+Challenge when the expected value is positive. Rearranging gives the break even probability, the minimum chance of winning that justifies a challenge:
+
+break even = cost / (run swing + cost)
+
+That captures the whole strategy in one line. A huge run swing (3-2, bases loaded) drives the break even down, so a coin flip is worth taking. A tiny run swing early in the game drives it up, so you need near certainty. Baseball Savant's "challenge confidence required" filter on the ABS leaderboard expresses the same idea.
+
+One guard first. Part 2 found two situations, both with only a runner on third, where noise made the run swing slightly negative (about -0.02 and -0.04 runs). A negative swing makes no baseball sense, since a ball is never worse for the hitter than a strike, and it breaks the break even formula, which divides by run swing plus cost. A first run of this notebook produced 119 break even values below 0 or above 1 from those two cells. I floor the run swing at zero, which treats those calls as worth nothing.
+
+```{r ev}
+called <- called |>
+  mutate(run_swing = pmax(run_swing, 0)) |>
+  mutate(
+    chal_team_id = if_else(original_call == "strike", bat_team_id, fld_team_id),
+    chal_left_now = if_else(original_call == "strike", bat_chal_left, fld_chal_left),
+    inning_capped = pmin(inning, 9L)
+  ) |>
+  left_join(option_value |> select(inning, value_second, value_last),
+            by = c("inning_capped" = "inning")) |>
+  mutate(
+    cost = case_when(chal_left_now >= 2 ~ value_second,
+                     chal_left_now == 1 ~ value_last,
+                     TRUE ~ NA_real_),               # no challenges left: no decision to make
+    ev         = p_win * run_swing - (1 - p_win) * cost,
+    break_even = cost / (run_swing + cost),
+    should_challenge = !is.na(ev) & ev > 0
+  )
+```
+
+# 12. How good were the actual decisions?
+
+## The league as a whole
+
+```{r league-decisions}
+called |>
+  filter(!is.na(ev)) |>
+  group_by(challenged) |>
+  summarise(
+    pitches          = n(),
+    positive_ev      = sum(should_challenge),
+    share_positive   = mean(should_challenge),
+    total_ev         = sum(ev[should_challenge])
+  )
+```
+
+The challenged row tells me how often players picked good spots. The unchallenged row shows how many positive value challenges were left on the table, and how many runs those were worth in total.
+
+## Team decision report card
+
+For each team I combine both sides of decision making:
+
+1. Value captured: the total expected value of the challenges it made.
+2. Value missed: the total expected value of positive challenges it passed on.
+3. Actual net runs: runs gained on wins, minus the cost of each loss. This is the closest match to Savant's "Runs Gained" minus "Runs Cost."
+
+```{r team-report}
+team_names <- bind_rows(
+  games |> select(team_id = home_id, team = home_name),
+  games |> select(team_id = away_id, team = away_name)
+) |> distinct(team_id, .keep_all = TRUE)
+
+team_report <- called |>
+  filter(!is.na(ev)) |>
+  group_by(team_id = chal_team_id) |>
+  summarise(
+    challenges     = sum(challenged),
+    ev_captured    = sum(ev[challenged]),
+    ev_missed      = sum(ev[!challenged & should_challenge]),
+    actual_net_runs = sum(if_else(challenged,
+                                  if_else(overturned, run_swing, -cost), 0)),
+    .groups = "drop"
+  ) |>
+  left_join(team_names, by = "team_id") |>
+  select(team, challenges, ev_captured, ev_missed, actual_net_runs) |>
+  arrange(desc(ev_captured))
+
+team_report
+```
+
+## Player decision grades
+
+Catchers and batters make most of the decisions, so I grade both. A player's challenges can be judged by their average expected value (picking good spots) and by actual results (did they win).
+
+For batters, I can also measure what they passed on: positive value challenges on their own called strikes that they let go. Missed opportunities on defense are tracked at the team level only, because the data does not record which catcher was behind the plate on unchallenged pitches.
+
+```{r player-grades}
+catcher_grades <- called |>
+  filter(challenged, challenger_role == "catcher") |>
+  group_by(chal_player_name) |>
+  summarise(challenges = n(),
+            win_rate   = mean(overturned),
+            avg_ev     = mean(ev, na.rm = TRUE),
+            total_ev   = sum(ev, na.rm = TRUE),
+            .groups = "drop") |>
+  filter(challenges >= 30) |>
+  arrange(desc(total_ev))
+
+head(catcher_grades, 10)
+tail(catcher_grades, 5)
+
+batter_grades <- called |>
+  filter(original_call == "strike", !is.na(ev)) |>
+  group_by(batter_id, batter_name) |>
+  summarise(
+    challenges  = sum(challenged & challenger_role == "batter", na.rm = TRUE),
+    win_rate    = mean(overturned[challenged & challenger_role == "batter"]),
+    ev_captured = sum(ev[challenged & challenger_role == "batter"], na.rm = TRUE),
+    ev_missed   = sum(ev[!challenged & should_challenge]),
+    discipline_pctile = first(discipline_pctile),
+    .groups = "drop"
+  ) |>
+  filter(challenges >= 10) |>
+  mutate(net_decision_value = ev_captured - ev_missed) |>
+  arrange(desc(net_decision_value))
+
+head(batter_grades, 10)
+tail(batter_grades, 5)
+```
+
+# 13. Does strike zone judgment carry over to challenges?
+
+This is the payoff for the discipline score from Part 1. Earlier, the best judgment hitters won slightly more challenges, but they also challenged pitches closer to the edge. So which is it? Do they have a real challenge skill, or do they just pick easier pitches?
+
+The model lets me separate the two. `p_win` already accounts for where the pitch was. If discipline still predicts winning after controlling for `p_win`, disciplined hitters have something extra. If it does not, their edge comes entirely from choosing better pitches.
+
+I use logistic regression with the model's log odds (`qlogis(p_win)`) as a control. Look at the `discipline_score` row: its estimate and p value.
+
+```{r discipline-skill}
+batter_ch <- called |>
+  filter(challenged, challenger_role == "batter", !is.na(discipline_score)) |>
+  mutate(logit_p = qlogis(pmin(pmax(p_win, 0.001), 0.999)))
+
+skill_model <- glm(overturned ~ logit_p + discipline_score,
+                   data = batter_ch, family = binomial)
+summary(skill_model)$coefficients
+```
+
+And the selection question: do disciplined hitters pick better spots, and do they spot more of the clearly wrong calls against them? I measure each qualified hitter's average `p_win` on the pitches he challenged, and his challenge rate on called strikes the model gives at least an 80% chance of being wrong (while he still had a challenge to use).
+
+```{r discipline-selection}
+selection <- called |>
+  filter(original_call == "strike", !is.na(discipline_score)) |>
+  group_by(batter_id, batter_name, discipline_score) |>
+  summarise(
+    batter_challenges = sum(challenged & challenger_role == "batter", na.rm = TRUE),
+    avg_p_win_chosen  = mean(p_win[challenged & challenger_role == "batter"]),
+    clear_misses      = sum(p_win > 0.8 & bat_chal_left > 0),
+    spotted_rate      = mean(challenged[p_win > 0.8 & bat_chal_left > 0]),
+    .groups = "drop"
+  ) |>
+  filter(batter_challenges >= 5, clear_misses >= 5)
+
+c(cor_discipline_pick_quality = cor(selection$discipline_score, selection$avg_p_win_chosen),
+  cor_discipline_spotting     = cor(selection$discipline_score, selection$spotted_rate))
+
+ggplot(selection, aes(discipline_score, spotted_rate)) +
+  geom_point(color = "#004687", alpha = 0.7) +
+  geom_smooth(method = "lm", color = "#BD9B60", se = TRUE) +
+  labs(title = "Do disciplined hitters catch more bad strike calls?",
+       subtitle = "Challenge rate on called strikes with 80%+ chance of being wrong, by plate discipline",
+       x = "Plate discipline score (z-score composite)", y = "Share of clear misses challenged") +
+  theme_minimal(base_size = 12)
+```
+
+# 14. Save
+
+I save the scored pitch table (the foundation for the interactive tool), the option value table, and the model comparison.
+
+```{r save}
+saveRDS(called,       file.path(out_dir, "called_pitches_scored_2026.rds"))
+saveRDS(option_value, file.path(out_dir, "option_value_2026.rds"))
+saveRDS(results,      file.path(out_dir, "model_results_2026.rds"))
+saveRDS(final_model,  file.path(out_dir, "final_model_2026.rds"))
+
+write.csv(round(results, 4), file.path(out_dir, "model_results_2026.csv"))
+
+# Pieces the visuals notebook (Part 5) redraws for the presentation,
+# saved here so Part 5 never has to refit the models
+saveRDS(list(
+  test_preds = tibble(model = rep(c("1 Baseline logistic", "2 Edge logistic", "3 Random forest", "4 Boosting"),
+                                  each = nrow(test)),
+                      p = c(p1_test, p2_test, p3_test, p4_test),
+                      y = rep(test$abs_strike, 4)),
+  importance    = imp,
+  boundary_grid = boundary_grid,
+  crossings     = crossings
+), file.path(out_dir, "model_figures_2026.rds"))
+write.csv(team_report,       file.path(out_dir, "team_decision_report_2026.csv"), row.names = FALSE)
+```
+
+# What comes next
+
+Part 4 builds the interactive tool: pick a count, base state, outs, inning and challenges left, and see the run swing, the break even probability, and a zone map showing where a challenge is worth making. After that, the presentation.

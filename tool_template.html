@@ -1,0 +1,823 @@
+<title>ABS Challenge Advisor</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&family=Public+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@500&display=swap">
+<style>
+/* Layout: scoreboard header, tab strip, then a two column workspace (controls | zone map) that stacks on phones. */
+:root {
+  --bg: #F1F5F3;
+  --surface: #FFFFFF;
+  --surface-2: #E6EEEA;
+  --ink: #10302B;
+  --muted: #4E6660;
+  --line: #C9D7D2;
+  --pine: #175149;
+  --accent: #175149;
+  --on-accent: #FFFFFF;
+  --teal: #54D8B1;
+  --red: #C52E19;
+  --rust: #AF4E24;
+  --bronze: #B67C3B;
+  --tan: #AC9765;
+  --go: #2FA884;
+  --hold: #AF4E24;
+  --header-bg: #175149;
+  --header-ink: #F1F5F3;
+  --header-sub: #B9D9CF;
+  --font-display: "Fraunces", Georgia, "Times New Roman", serif;
+  --font-ui: "Public Sans", "Segoe UI", system-ui, sans-serif;
+  --font-body: "Public Sans", "Segoe UI", system-ui, sans-serif;
+  --font-data: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Consolas, monospace;
+  --radius: 6px;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0B1A17; --surface: #11241F; --surface-2: #183029; --ink: #E3EEEA; --muted: #9AB2AB;
+    --line: #26423A; --pine: #175149; --accent: #54D8B1; --on-accent: #0B1A17;
+    --teal: #54D8B1; --red: #E0533D; --rust: #D07042; --bronze: #D09A5A; --tan: #C2AE80;
+    --go: #54D8B1; --hold: #D07042;
+    --header-bg: #0F2A25; --header-ink: #E3EEEA; --header-sub: #8FC7B6;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0B1A17; --surface: #11241F; --surface-2: #183029; --ink: #E3EEEA; --muted: #9AB2AB;
+  --line: #26423A; --pine: #175149; --accent: #54D8B1; --on-accent: #0B1A17;
+  --teal: #54D8B1; --red: #E0533D; --rust: #D07042; --bronze: #D09A5A; --tan: #C2AE80;
+  --go: #54D8B1; --hold: #D07042;
+  --header-bg: #0F2A25; --header-ink: #E3EEEA; --header-sub: #8FC7B6;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-body);
+  font-size: 15px;
+  line-height: 1.5;
+}
+body::before {
+  content: ""; position: fixed; inset: 0 0 auto; height: env(safe-area-inset-top, 0px);
+  z-index: 10; background: var(--header-bg);
+}
+.wrap {
+  max-width: 1180px;
+  margin: 0 auto;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+
+/* Header */
+header.board { background: var(--header-bg); color: var(--header-ink); }
+header.board .wrap { padding-block: 22px 0; display: grid; gap: 14px; }
+.title-row { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px 24px; }
+h1 {
+  font-family: var(--font-display); font-weight: 700; font-size: clamp(30px, 5vw, 46px);
+  letter-spacing: -0.01em; line-height: 1.05; margin: 0; text-wrap: balance;
+}
+h1 .tag { color: var(--teal); }
+.season { font-family: var(--font-data); font-size: 12px; color: var(--header-sub); letter-spacing: 0.04em; }
+.facts { display: flex; flex-wrap: wrap; gap: 6px 22px; font-size: 13.5px; color: var(--header-sub); }
+.facts b { color: var(--header-ink); font-family: var(--font-data); font-weight: 500; }
+
+/* Tabs */
+nav.tabs { display: flex; gap: 2px; overflow-x: auto; margin-top: 4px; }
+nav.tabs button {
+  font-family: var(--font-ui); font-weight: 600; font-size: 14px; letter-spacing: 0.06em; text-transform: uppercase;
+  background: transparent; color: var(--header-sub); border: 0; padding: 10px 16px 11px; cursor: pointer;
+  border-radius: var(--radius) var(--radius) 0 0; white-space: nowrap;
+}
+nav.tabs button:hover { color: var(--header-ink); }
+nav.tabs button[aria-selected="true"] { background: var(--bg); color: var(--ink); }
+button:focus-visible, select:focus-visible, input:focus-visible, th:focus-visible {
+  outline: 2px solid var(--bronze); outline-offset: 2px;
+}
+
+main { padding-block: 22px 40px; }
+.panel[hidden] { display: none !important; }
+
+/* Shared controls */
+.label {
+  font-family: var(--font-ui); font-weight: 600; font-size: 11.5px; letter-spacing: 0.1em;
+  text-transform: uppercase; color: var(--muted); margin: 0 0 6px;
+}
+.seg { display: flex; flex-wrap: wrap; gap: 4px; }
+.seg button, .chip {
+  font-family: var(--font-body); font-weight: 600; font-size: 14px; color: var(--ink);
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 7px 12px; cursor: pointer; min-width: 44px; font-variant-numeric: tabular-nums;
+}
+.seg button:hover { border-color: var(--accent); }
+.seg button[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+select, input[type="search"] {
+  font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line);
+  border-radius: var(--radius); padding: 7px 10px;
+}
+
+/* Calculator */
+.calc { display: grid; grid-template-columns: minmax(280px, 340px) minmax(0, 1fr); gap: 22px; align-items: start; }
+.controls {
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 18px; display: grid; gap: 18px;
+}
+.count-grid { display: grid; grid-template-columns: auto repeat(3, 1fr); gap: 4px; align-items: center; }
+.count-grid .axis { font-family: var(--font-data); font-size: 11px; color: var(--muted); text-align: center; }
+.count-grid button {
+  font-family: var(--font-data); font-weight: 500; font-size: 14px; padding: 7px 0; color: var(--ink);
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); cursor: pointer;
+}
+.count-grid button:hover { border-color: var(--accent); }
+.count-grid button[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+
+.diamond-wrap { display: flex; align-items: center; gap: 16px; }
+.diamond { position: relative; width: 108px; height: 108px; flex: none; }
+.diamond::before {
+  content: ""; position: absolute; inset: 22px; border: 2px solid var(--line); transform: rotate(45deg);
+}
+.base {
+  position: absolute; width: 30px; height: 30px; transform: rotate(45deg); cursor: pointer;
+  border: 2px solid var(--muted); background: var(--surface); border-radius: 3px; padding: 0;
+}
+.base[aria-pressed="true"] { background: var(--bronze); border-color: var(--bronze); }
+.base.b2 { left: 39px; top: 6px; }
+.base.b3 { left: 6px; top: 39px; }
+.base.b1 { right: 6px; top: 39px; }
+.home { position: absolute; left: 44px; bottom: 6px; width: 20px; height: 20px; transform: rotate(45deg); background: var(--line); }
+.runners-text { font-size: 14px; color: var(--muted); }
+.runners-text b { color: var(--ink); font-weight: 600; display: block; font-size: 15px; }
+
+.who { font-size: 13.5px; color: var(--muted); margin-top: 6px; }
+.who b { color: var(--ink); }
+
+.results { display: grid; gap: 16px; min-width: 0; }
+.kpis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.kpi { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; }
+.kpi .v { font-family: var(--font-display); font-weight: 600; font-size: 34px; line-height: 1.05; font-variant-numeric: tabular-nums; }
+.kpi .u { font-size: 12.5px; color: var(--muted); }
+.kpi.be { border-color: var(--accent); }
+.kpi.be .v { color: var(--accent); }
+.verdict {
+  font-size: 15.5px; background: var(--surface-2); border-radius: var(--radius); padding: 10px 14px; margin: 0;
+}
+.verdict b { font-weight: 700; }
+.verdict .why { display: inline-block; margin-top: 4px; font-size: 13.5px; color: var(--muted); }
+
+.zone-card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px; display: grid; gap: 10px; }
+.zone-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; }
+.zone-title { font-family: var(--font-display); font-weight: 600; font-size: 21px; letter-spacing: 0; margin: 0; }
+.zone-body { display: grid; grid-template-columns: minmax(0, 440px) minmax(0, 1fr); gap: 16px; align-items: start; }
+canvas#zone { width: 100%; max-width: 100%; aspect-ratio: 2.15 / 2.9; display: block; border-radius: 4px; touch-action: none; cursor: crosshair; }
+.readout { display: grid; gap: 10px; font-size: 14px; }
+.readout .rows { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; font-variant-numeric: tabular-nums; }
+.readout .rows span:nth-child(odd) { color: var(--muted); }
+.readout .rows span:nth-child(even) { font-family: var(--font-data); text-align: right; }
+.row-groups { display: grid; gap: 12px; margin-top: 10px; }
+.row-groups .rows span:nth-child(even) { white-space: nowrap; }
+.row-groups .rows span:first-child + span { white-space: normal; }
+.row-groups .group { display: grid; gap: 4px; padding-top: 10px; border-top: 1px solid var(--surface-2); }
+.row-groups .group:first-child { border-top: 0; padding-top: 0; }
+.row-groups .sub { font-family: var(--font-ui); font-weight: 600; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); margin: 0; }
+.pill { display: inline-block; font-family: var(--font-ui); font-weight: 700; letter-spacing: 0.08em; font-size: 12px; padding: 3px 10px; border-radius: 99px; text-transform: uppercase; }
+.pill.go { background: var(--go); color: #08221C; }
+.pill.hold { background: var(--hold); color: #FFFFFF; }
+.pill.na { background: var(--surface-2); color: var(--muted); }
+.legend { display: grid; gap: 6px; font-size: 13px; color: var(--muted); }
+.legend .bar { height: 10px; border-radius: 3px; }
+.legend .ends { display: flex; justify-content: space-between; gap: 12px; }
+.key { display: flex; align-items: center; gap: 8px; }
+.swatch-line { width: 22px; height: 0; border-top: 2px dashed var(--tan); }
+.swatch-line.abs { border-top: 2px solid var(--ink); }
+.note { font-size: 13px; color: var(--muted); margin: 0; }
+
+/* Tables */
+.toolbar { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; justify-content: space-between; margin-bottom: 12px; }
+.table-scroll { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { padding: 8px 12px; text-align: right; white-space: nowrap; }
+th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+th {
+  font-family: var(--font-ui); font-weight: 600; font-size: 11.5px; letter-spacing: 0.08em; text-transform: uppercase;
+  color: var(--muted); border-bottom: 1px solid var(--line); cursor: pointer; user-select: none; position: sticky; top: 0; background: var(--surface);
+}
+th[aria-sort="ascending"]::after { content: " \25B2"; color: var(--accent); }
+th[aria-sort="descending"]::after { content: " \25BC"; color: var(--accent); }
+td { border-bottom: 1px solid var(--surface-2); font-variant-numeric: tabular-nums; }
+td.num { font-family: var(--font-data); font-size: 13px; }
+td.rank { color: var(--muted); font-family: var(--font-data); font-size: 12px; width: 1%; padding-right: 0; text-align: left; }
+tr:last-child td { border-bottom: 0; }
+.pos { color: var(--go); }
+.neg { color: var(--hold); }
+.defs { display: grid; gap: 4px; margin-top: 12px; }
+
+/* Break-even grid */
+.be-controls { display: flex; flex-wrap: wrap; gap: 16px 28px; margin-bottom: 14px; }
+table.be td { text-align: center; font-family: var(--font-data); font-size: 13px; padding: 7px 8px; }
+table.be th { text-align: center; cursor: default; }
+table.be td.count { font-family: var(--font-display); font-weight: 700; font-size: 16px; text-align: left; color: var(--ink); }
+.be-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 12px; font-size: 13px; color: var(--muted); }
+.be-legend .grad { width: 180px; max-width: 40vw; height: 10px; border-radius: 3px; }
+
+h2 { font-family: var(--font-display); font-weight: 600; font-size: 28px; margin: 0 0 4px; text-wrap: balance; }
+.lede { max-width: 68ch; color: var(--muted); margin: 0 0 16px; }
+
+footer { border-top: 1px solid var(--line); }
+footer .wrap { padding-block: 18px 28px; font-size: 13px; color: var(--muted); display: grid; gap: 6px; max-width: 1180px; }
+
+@media (max-width: 860px) {
+  .calc { grid-template-columns: minmax(0, 1fr); }
+  .zone-body { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 480px) {
+  .kpi .v { font-size: 27px; }
+  .kpis { gap: 6px; }
+  .kpi { padding: 10px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .seg button, .count-grid button, .base { transition: background-color 120ms ease, border-color 120ms ease; }
+}
+</style>
+
+<header class="board">
+  <div class="wrap">
+    <div class="title-row">
+      <h1>ABS Challenge <span class="tag">Advisor</span></h1>
+      <span class="season" id="season-line"></span>
+    </div>
+    <div class="facts" id="facts"></div>
+    <nav class="tabs" role="tablist" aria-label="Tool sections">
+      <button role="tab" id="tab-calculator" aria-controls="panel-calculator" data-view="calculator">Challenge calculator</button>
+      <button role="tab" id="tab-leaderboards" aria-controls="panel-leaderboards" data-view="leaderboards">Leaderboards</button>
+      <button role="tab" id="tab-break-even" aria-controls="panel-break-even" data-view="break-even">Break-even by count</button>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+  <!-- Calculator -->
+  <section class="panel" id="panel-calculator" role="tabpanel" aria-labelledby="tab-calculator">
+    <div class="calc">
+      <div class="controls">
+        <div>
+          <p class="label">Count (balls by strikes)</p>
+          <div class="count-grid" id="count-grid"></div>
+        </div>
+        <div class="two">
+          <div>
+            <p class="label">Outs</p>
+            <div class="seg" id="outs-seg"></div>
+          </div>
+          <div>
+            <p class="label">Inning</p>
+            <select id="inning-select" aria-label="Inning"></select>
+          </div>
+        </div>
+        <div>
+          <p class="label">Runners</p>
+          <div class="diamond-wrap">
+            <div class="diamond">
+              <button class="base b2" id="base-2" aria-pressed="false" aria-label="Runner on second"></button>
+              <button class="base b3" id="base-3" aria-pressed="false" aria-label="Runner on third"></button>
+              <button class="base b1" id="base-1" aria-pressed="false" aria-label="Runner on first"></button>
+              <span class="home" aria-hidden="true"></span>
+            </div>
+            <div class="runners-text" id="runners-text"></div>
+          </div>
+        </div>
+        <div>
+          <p class="label">Umpire's call</p>
+          <div class="seg" id="call-seg"></div>
+          <p class="who" id="who-line"></p>
+        </div>
+        <div>
+          <p class="label">Challenges left for that team</p>
+          <div class="seg" id="left-seg"></div>
+        </div>
+        <div>
+          <p class="label">Pitch type</p>
+          <div class="seg" id="pitch-seg"></div>
+        </div>
+      </div>
+
+      <div class="results">
+        <div class="kpis">
+          <div class="kpi"><div class="u">Runs at stake on this call</div><div class="v" id="kpi-swing"></div><div class="u">runs</div></div>
+          <div class="kpi"><div class="u">Cost of losing the challenge</div><div class="v" id="kpi-cost"></div><div class="u">runs</div></div>
+          <div class="kpi be"><div class="u">Confidence needed to challenge</div><div class="v" id="kpi-be"></div><div class="u" id="kpi-be-sub"></div></div>
+        </div>
+        <p class="verdict" id="verdict"></p>
+
+        <div class="zone-card">
+          <div class="zone-top">
+            <h2 class="zone-title" id="zone-title">Where a challenge pays off</h2>
+            <div class="seg" id="map-seg" role="group" aria-label="Map view"></div>
+          </div>
+          <p class="note" style="margin-top:-4px">Catcher's view, typical right handed hitter</p>
+          <div class="zone-body">
+            <canvas id="zone" aria-label="Strike zone map showing where challenging has positive expected value"></canvas>
+            <div class="readout">
+              <div id="hover-box">
+                <p class="label">Selected location</p>
+                <div id="hover-pill"></div>
+                <div id="hover-rows" class="row-groups"></div>
+              </div>
+              <div class="legend">
+                <p class="label" style="margin:0">Map key</p>
+                <div id="legend-value">
+                  <div class="bar" id="legend-bar"></div>
+                  <div class="ends"><span>Don't challenge</span><span>Challenge</span></div>
+                </div>
+                <div id="legend-disagree" hidden>
+                  <div class="bar" id="legend-bar-ump"></div>
+                  <div class="ends"><span>More balls than ABS</span><span>More strikes than ABS</span></div>
+                </div>
+                <div class="key"><span class="swatch-line"></span><span>Rulebook zone for this hitter</span></div>
+                <div class="key"><span class="swatch-line abs"></span><span>Where ABS actually flips to strike (model 50% line)</span></div>
+              </div>
+              <p class="note" id="map-note"></p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Leaderboards -->
+  <section class="panel" id="panel-leaderboards" role="tabpanel" aria-labelledby="tab-leaderboards" hidden>
+    <h2>Who makes the best challenge decisions?</h2>
+    <p class="lede">Value is measured in runs. Captured value is the expected value of the challenges a team or player made. Missed value is the expected value of good challenges they passed on while they still had one available.</p>
+    <div class="toolbar">
+      <div class="seg" id="board-seg"></div>
+      <input type="search" id="board-search" placeholder="Search by name" aria-label="Search by name">
+    </div>
+    <div class="table-scroll"><table id="board-table"></table></div>
+    <div class="defs" id="board-defs"></div>
+  </section>
+
+  <!-- Break-even grid -->
+  <section class="panel" id="panel-break-even" role="tabpanel" aria-labelledby="tab-break-even" hidden>
+    <h2>How sure do you need to be?</h2>
+    <p class="lede">Each cell answers one question for the batter or catcher: how sure do you need to be that the call is wrong before you challenge? Low numbers (teal) mean challenge on a hunch. High numbers (rust) mean only challenge when you are certain. Hover a cell for the "1 in X" version.</p>
+    <div class="be-controls">
+      <div><p class="label">Outs</p><div class="seg" id="be-outs"></div></div>
+      <div><p class="label">Inning</p><select id="be-inning" aria-label="Inning for break-even grid"></select></div>
+      <div><p class="label">Challenges left</p><div class="seg" id="be-left"></div></div>
+    </div>
+    <div class="table-scroll"><table class="be" id="be-table"></table></div>
+    <div class="be-legend"><span>Challenge on a hunch</span><span class="grad" id="be-grad"></span><span>Only if certain</span></div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap" id="footer-notes"></div>
+</footer>
+
+<script>
+const DATA = __TOOL_DATA__;
+
+/* ---------- helpers ---------- */
+const $ = (id) => document.getElementById(id);
+const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const fmt = (x, d = 2) => (x === null || x === undefined || Number.isNaN(x)) ? "n/a" : Number(x).toFixed(d);
+const pct = (x, d = 0) => (x === null || x === undefined || Number.isNaN(x)) ? "n/a" : (100 * x).toFixed(d) + "%";
+const BASE_NAMES = { "___": "Bases empty", "1__": "Runner on 1st", "_2_": "Runner on 2nd", "__3": "Runner on 3rd",
+  "12_": "1st and 2nd", "1_3": "1st and 3rd", "_23": "2nd and 3rd", "123": "Bases loaded" };
+const BASE_ORDER = ["___", "1__", "_2_", "__3", "12_", "1_3", "_23", "123"];
+
+function hexToRgb(h) {
+  const m = h.replace("#", "").slice(0, 6);
+  return [parseInt(m.slice(0, 2), 16), parseInt(m.slice(2, 4), 16), parseInt(m.slice(4, 6), 16)];
+}
+function mix(a, b, t) { return a.map((v, i) => Math.round(v + (b[i] - v) * t)); }
+
+/* ---------- lookups ---------- */
+const swingMap = new Map(DATA.swing.map(r => [`${r.b}|${r.o}|${r.ba}|${r.s}`, r.rs]));
+const optMap = new Map(DATA.option.map(r => [r.inning, r]));
+function runSwing(b, o, ba, s) { return swingMap.get(`${b}|${o}|${ba}|${s}`) ?? 0; }
+function costOf(inning, left) {
+  const row = optMap.get(Math.min(inning, 9));
+  if (!row || left <= 0) return null;
+  return left >= 2 ? row.second : row.last;
+}
+function breakEven(swing, cost) { return (cost === null) ? null : cost / (swing + cost); }
+// Plain-language version of a probability, e.g. 0.26 -> "about 1 in 4", 0.62 -> "about 6 in 10"
+function oneIn(p) {
+  if (p === null || p === undefined) return "";
+  if (p < 0.02) return "less than 1 in 50";
+  if (p <= 0.5) return `about 1 in ${Math.round(1 / p)}`;
+  if (p >= 0.95) return "nearly certain";
+  return `about ${Math.round(p * 10)} in 10`;
+}
+
+/* ---------- header and footer ---------- */
+const M = DATA.meta;
+$("season-line").textContent = `${M.season} REGULAR SEASON`;
+$("facts").innerHTML =
+  `<span><b>${M.called_pitches.toLocaleString()}</b> called pitches</span>` +
+  `<span><b>${M.challenges.toLocaleString()}</b> ABS challenges</span>` +
+  `<span><b>${pct(M.overturn_rate, 1)}</b> overturned</span>` +
+  `<span>Umpires matched ABS on <b>${pct(M.ump_agree, 1)}</b> of calls</span>` +
+  `<span>Model test accuracy <b>${pct(M.test_accuracy, 1)}</b></span>`;
+$("footer-notes").innerHTML =
+  `<span>Run values come from a RE288 run expectancy matrix (24 base and out states by 12 counts) built from 2026 innings 1 through 8. ` +
+  `ABS probabilities come from a gradient boosting model trained on March through July challenges and tested on August and September (accuracy ${pct(M.test_accuracy, 1)}, AUC ${fmt(M.test_auc, 3)}).</span>` +
+  `<span>The cost of a lost challenge is estimated from how many future runs teams gained with two challenges left versus one, and one versus none, at the same inning. ` +
+  `The zone map uses a typical hitter (zone ${fmt(M.sz_bot, 2)} to ${fmt(M.sz_top, 2)} ft) and median right handed pitch traits for each pitch type.</span>` +
+  `<span>Umpire rates come from a second gradient boosting model of the umpire's original call on every 2026 called pitch. They are shown for context only: adding the umpire's call to the ABS model did not improve its predictions, so it never changes the Challenge or Don't challenge advice.</span>` +
+  `<span>Data: MLB Stats API via baseballr. Built for SAL 608 by Jacob Milham.</span>`;
+
+/* ---------- state ---------- */
+const state = { balls: 1, strikes: 1, outs: 1, on1: true, on2: false, on3: false, inning: 5, left: 2, call: "strike", pitch: "fastball", map: "value", hover: null };
+
+/* ---------- build controls ---------- */
+function makeSeg(container, options, getter, setter) {
+  container.innerHTML = "";
+  options.forEach(([value, label]) => {
+    const b = document.createElement("button");
+    b.type = "button"; b.textContent = label; b.id = `${container.id}-${String(value).replace(/\W/g, "")}`;
+    b.addEventListener("click", () => { setter(value); render(); });
+    container.appendChild(b);
+  });
+  container._sync = () => [...container.children].forEach((b, i) =>
+    b.setAttribute("aria-pressed", String(options[i][0] === getter())));
+}
+
+const countGrid = $("count-grid");
+countGrid.appendChild(Object.assign(document.createElement("span"), { className: "axis", textContent: "" }));
+[0, 1, 2].forEach(s => countGrid.appendChild(Object.assign(document.createElement("span"), { className: "axis", textContent: `${s} K` })));
+for (let ba = 0; ba <= 3; ba++) {
+  countGrid.appendChild(Object.assign(document.createElement("span"), { className: "axis", textContent: `${ba} B` }));
+  for (let s = 0; s <= 2; s++) {
+    const b = document.createElement("button");
+    b.type = "button"; b.textContent = `${ba}-${s}`; b.id = `count-${ba}-${s}`;
+    b.dataset.b = ba; b.dataset.s = s;
+    b.addEventListener("click", () => { state.balls = ba; state.strikes = s; render(); });
+    countGrid.appendChild(b);
+  }
+}
+
+makeSeg($("outs-seg"), [[0, "0"], [1, "1"], [2, "2"]], () => state.outs, v => state.outs = v);
+makeSeg($("call-seg"), [["ball", "Ball"], ["strike", "Strike"]], () => state.call, v => state.call = v);
+makeSeg($("left-seg"), [[2, "2"], [1, "1"], [0, "0"]], () => state.left, v => state.left = v);
+makeSeg($("pitch-seg"), [["fastball", "Fastball"], ["breaking", "Breaking"], ["offspeed", "Offspeed"]], () => state.pitch, v => state.pitch = v);
+makeSeg($("map-seg"), [["value", "Challenge value"], ["disagree", "Umpire vs ABS"]], () => state.map, v => state.map = v);
+
+const inningSel = $("inning-select");
+for (let i = 1; i <= 10; i++) {
+  const o = document.createElement("option"); o.value = i; o.textContent = i === 10 ? "10th or later" : ordinal(i);
+  inningSel.appendChild(o);
+}
+inningSel.addEventListener("change", () => { state.inning = Number(inningSel.value); render(); });
+function ordinal(n) { return n + (n === 1 ? "st" : n === 2 ? "nd" : n === 3 ? "rd" : "th"); }
+
+[1, 2, 3].forEach(n => $(`base-${n}`).addEventListener("click", () => { state[`on${n}`] = !state[`on${n}`]; render(); }));
+
+function basesCode() { return (state.on1 ? "1" : "_") + (state.on2 ? "2" : "_") + (state.on3 ? "3" : "_"); }
+
+/* ---------- zone map ---------- */
+const G = DATA.grid;
+const NX = G.px.length, NZ = G.pz.length;
+const PX_MIN = G.px[0], PX_MAX = G.px[NX - 1], PZ_MIN = G.pz[0], PZ_MAX = G.pz[NZ - 1];
+const STEP = G.px[1] - G.px[0];
+const canvas = $("zone");
+const ctx = canvas.getContext("2d");
+
+function pStrikeAt(ix, iz) { return G.p[state.pitch][iz * NX + ix]; }
+function pUmpAt(ix, iz) { return G.pu[state.pitch][iz * NX + ix]; }
+// Chance the umpire and ABS disagree at a spot (treating the two as independent given location)
+function pWrong(pU, pA) { return pU * (1 - pA) + (1 - pU) * pA; }
+function pWin(pS) { return state.call === "ball" ? pS : 1 - pS; }
+
+function evAt(pW, swing, cost) { return cost === null ? null : pW * swing - (1 - pW) * cost; }
+
+function drawZone() {
+  const rect = canvas.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.max(1, Math.round(rect.width * dpr)), H = Math.max(1, Math.round(rect.height * dpr));
+  if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
+
+  const xToC = x => (x - (PX_MIN - STEP / 2)) / (PX_MAX - PX_MIN + STEP) * W;
+  const zToC = z => H - (z - (PZ_MIN - STEP / 2)) / (PZ_MAX - PZ_MIN + STEP) * H;
+  const cw = W / NX, ch = H / NZ;
+
+  const surf = hexToRgb(css("--surface"));
+  const go = hexToRgb(css("--teal"));
+  const hold = hexToRgb(css("--rust"));
+  const extraK = hexToRgb(css("--red"));
+  const extraB = hexToRgb(css("--accent"));
+  const swing = runSwing(basesCode(), state.outs, state.balls, state.strikes);
+  const cost = costOf(state.inning, state.left);
+
+  ctx.clearRect(0, 0, W, H);
+  for (let iz = 0; iz < NZ; iz++) {
+    for (let ix = 0; ix < NX; ix++) {
+      const pW = pWin(pStrikeAt(ix, iz));
+      let col;
+      if (state.map === "disagree") {
+        // Positive: umpires call strikes more often than ABS would. Negative: fewer.
+        const net = pUmpAt(ix, iz) - pStrikeAt(ix, iz);
+        const t = Math.min(1, Math.abs(net) / 0.5);
+        col = net >= 0 ? mix(surf, extraK, t * 0.95) : mix(surf, extraB, t * 0.95);
+      } else if (cost === null) {
+        col = mix(surf, hexToRgb(css("--line")), 0.5 * (1 - Math.abs(pW - 0.5) * 2));
+      } else {
+        const ev = evAt(pW, swing, cost);
+        col = ev >= 0 ? mix(surf, go, Math.min(1, ev / Math.max(swing, 1e-6)) * 0.9 + 0.1)
+                      : mix(surf, hold, Math.min(1, -ev / Math.max(cost, 1e-6)) * 0.55);
+      }
+      ctx.fillStyle = `rgb(${col[0]},${col[1]},${col[2]})`;
+      ctx.fillRect(Math.floor(ix * cw), Math.floor(H - (iz + 1) * ch), Math.ceil(cw) + 1, Math.ceil(ch) + 1);
+    }
+  }
+
+  // ABS 50% line: draw cell edges where the strike probability crosses 0.5
+  ctx.strokeStyle = css("--ink"); ctx.lineWidth = 2 * dpr; ctx.beginPath();
+  for (let iz = 0; iz < NZ; iz++) {
+    for (let ix = 0; ix < NX; ix++) {
+      const a = pStrikeAt(ix, iz) >= 0.5;
+      if (ix + 1 < NX && a !== (pStrikeAt(ix + 1, iz) >= 0.5)) {
+        const x = (ix + 1) * cw; ctx.moveTo(x, H - (iz + 1) * ch); ctx.lineTo(x, H - iz * ch);
+      }
+      if (iz + 1 < NZ && a !== (pStrikeAt(ix, iz + 1) >= 0.5)) {
+        const y = H - (iz + 1) * ch; ctx.moveTo(ix * cw, y); ctx.lineTo((ix + 1) * cw, y);
+      }
+    }
+  }
+  ctx.stroke();
+
+  // Rulebook zone
+  const half = 17 / 24;
+  ctx.setLineDash([6 * dpr, 5 * dpr]); ctx.strokeStyle = css("--tan"); ctx.lineWidth = 2 * dpr;
+  ctx.strokeRect(xToC(-half), zToC(M.sz_top), xToC(half) - xToC(-half), zToC(M.sz_bot) - zToC(M.sz_top));
+  ctx.setLineDash([]);
+
+  // Home plate width marker at the bottom
+  ctx.fillStyle = css("--bronze");
+  ctx.fillRect(xToC(-half), H - 5 * dpr, xToC(half) - xToC(-half), 5 * dpr);
+
+  // Selected spot
+  {
+    const h = state.hover || defaultHover();
+    const x = xToC(G.px[h.ix]), y = zToC(G.pz[h.iz]);
+    ctx.strokeStyle = css("--ink"); ctx.lineWidth = 2 * dpr;
+    ctx.beginPath(); ctx.arc(x, y, 7 * dpr, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = css("--surface");
+    ctx.beginPath(); ctx.arc(x, y, 3 * dpr, 0, Math.PI * 2); ctx.fill();
+  }
+}
+
+function locate(evt) {
+  const r = canvas.getBoundingClientRect();
+  const fx = (evt.clientX - r.left) / r.width, fz = 1 - (evt.clientY - r.top) / r.height;
+  const ix = Math.min(NX - 1, Math.max(0, Math.floor(fx * NX)));
+  const iz = Math.min(NZ - 1, Math.max(0, Math.floor(fz * NZ)));
+  return { ix, iz };
+}
+canvas.addEventListener("pointermove", e => { state.hover = locate(e); renderZoneOnly(); });
+canvas.addEventListener("pointerdown", e => { state.hover = locate(e); renderZoneOnly(); });
+
+function defaultHover() {
+  // Start on a borderline spot: one inch off the outer edge, mid height
+  const px = 17 / 24 + 1 / 12, pz = (M.sz_top + M.sz_bot) / 2;
+  return { ix: Math.round((px - PX_MIN) / STEP), iz: Math.round((pz - PZ_MIN) / STEP) };
+}
+
+function renderReadout() {
+  const h = state.hover || defaultHover();
+  const pS = pStrikeAt(h.ix, h.iz), pW = pWin(pS), pU = pUmpAt(h.ix, h.iz);
+  const swing = runSwing(basesCode(), state.outs, state.balls, state.strikes);
+  const cost = costOf(state.inning, state.left);
+  const ev = evAt(pW, swing, cost);
+  const xIn = G.px[h.ix] * 12, zFt = G.pz[h.iz];
+  const side = Math.abs(xIn) < 0.05 ? "center" : (xIn < 0 ? "left of center" : "right of center");
+  let pill;
+  if (cost === null) pill = `<span class="pill na">No challenge left</span>`;
+  else pill = ev > 0 ? `<span class="pill go">Challenge</span>` : `<span class="pill hold">Don't challenge</span>`;
+  $("hover-pill").innerHTML = pill;
+  $("hover-rows").innerHTML =
+    `<div class="group"><div class="rows">` +
+      `<span>Location</span><span>${Math.abs(xIn).toFixed(1)} in ${side}, ${zFt.toFixed(2)} ft high</span>` +
+    `</div></div>` +
+    `<div class="group"><p class="sub">How often this spot is called a strike</p><div class="rows">` +
+      `<span>By ABS</span><span>${pct(pS, 1)}</span>` +
+      `<span>By umpires</span><span>${pct(pU, 1)}</span>` +
+    `</div></div>` +
+    `<div class="group"><p class="sub">The challenge</p><div class="rows">` +
+      `<span>Chance the call is wrong here</span><span>${pct(pWrong(pU, pS), 1)}</span>` +
+      `<span>Chance a challenge wins</span><span>${pct(pW, 1)}</span>` +
+      `<span>Expected value</span><span class="${ev === null ? "" : ev > 0 ? "pos" : "neg"}">${ev === null ? "n/a" : (ev > 0 ? "+" : "") + ev.toFixed(3) + " runs"}</span>` +
+    `</div></div>`;
+}
+
+function renderZoneOnly() { drawZone(); renderReadout(); }
+
+function renderLegend() {
+  const surf = css("--surface"), teal = css("--teal"), rust = css("--rust");
+  $("legend-bar").style.background = `linear-gradient(90deg, ${rust} 0%, ${surf} 50%, ${teal} 100%)`;
+  $("legend-bar-ump").style.background = `linear-gradient(90deg, ${css("--accent")} 0%, ${surf} 50%, ${css("--red")} 100%)`;
+  $("be-grad").style.background = `linear-gradient(90deg, ${teal}, ${surf}, ${rust})`;
+}
+
+/* ---------- main render ---------- */
+function render() {
+  inningSel.value = String(state.inning);
+  [...countGrid.querySelectorAll("button")].forEach(b =>
+    b.setAttribute("aria-pressed", String(Number(b.dataset.b) === state.balls && Number(b.dataset.s) === state.strikes)));
+  ["outs-seg", "call-seg", "left-seg", "pitch-seg"].forEach(id => $(id)._sync());
+  [1, 2, 3].forEach(n => $(`base-${n}`).setAttribute("aria-pressed", String(state[`on${n}`])));
+
+  const code = basesCode();
+  $("runners-text").innerHTML = `<b>${BASE_NAMES[code]}</b>${state.outs} out${state.outs === 1 ? "" : "s"}, count ${state.balls}-${state.strikes}`;
+  $("who-line").innerHTML = state.call === "strike"
+    ? `Called strike: the <b>batter</b> decides whether to challenge.`
+    : `Called ball: the <b>catcher or pitcher</b> decides whether to challenge.`;
+
+  const swing = runSwing(code, state.outs, state.balls, state.strikes);
+  const cost = costOf(state.inning, state.left);
+  const be = breakEven(swing, cost);
+  $("kpi-swing").textContent = swing.toFixed(3);
+  $("kpi-cost").textContent = cost === null ? "n/a" : cost.toFixed(3);
+  $("kpi-be").textContent = be === null ? "n/a" : (swing < 0.01 ? "n/a" : pct(be));
+  $("kpi-be-sub").textContent = (be === null || swing < 0.01) ? "no decision to make" : `sure the call is wrong, ${oneIn(be)}`;
+
+  const what = state.balls === 3 && state.call === "strike" ? "ball four instead of a strike" :
+               state.strikes === 2 && state.call === "ball" ? "strike three instead of a ball" :
+               state.balls === 3 ? "ball four" : state.strikes === 2 ? "strike three" : "one more ball or strike";
+  if (cost === null) {
+    $("verdict").innerHTML = `This team has no challenges left, so there is no decision to make. The call is worth <b>${swing.toFixed(3)} runs</b>.`;
+  } else if (swing < 0.01) {
+    $("verdict").innerHTML = `In this spot a ball and a strike are worth about the same, so a challenge has nothing to gain. Save it.`;
+  } else {
+    const who = state.call === "strike" ? "Batter" : "Catcher";
+    const wrong = state.call === "strike" ? "this strike was really a ball" : "this ball was really a strike";
+    $("verdict").innerHTML = `<b>${who}: challenge if you're at least ${pct(be)} sure ${wrong}</b> (${oneIn(be)}). Less sure than that? Let it go and keep the challenge.` +
+      `<br><span class="why">Why: winning gains ${swing.toFixed(3)} runs, and losing gives up a challenge worth about ${cost.toFixed(3)} runs later in the game.</span>`;
+  }
+  $("map-seg")._sync();
+  const dis = state.map === "disagree";
+  $("legend-value").hidden = dis;
+  $("legend-disagree").hidden = !dis;
+  $("zone-title").textContent = dis ? "Where umpires and ABS disagree"
+    : (state.call === "strike" ? "Where a batter should challenge a called strike" : "Where the defense should challenge a called ball");
+  $("map-note").textContent = dis
+    ? "Red spots get called strikes by umpires more often than ABS would call them. Green spots get called balls more often than ABS would. The deeper the color, the more often umpires miss there. Hover a spot for the exact rates."
+    : "Tap or hover any spot to see the call. Teal means challenge: the deeper the teal, the more runs a challenge is expected to gain. Rust means don't: the deeper the rust, the more a challenge would likely waste.";
+
+  drawZone(); renderReadout(); renderBreakEven();
+}
+
+/* ---------- leaderboards ---------- */
+const BOARDS = {
+  teams: {
+    label: "Teams", data: DATA.teams, sort: ["ev_captured", -1],
+    cols: [["name", "Team", "text"], ["challenges", "Challenges", "int"], ["win_rate", "Win %", "pct"],
+           ["ev_captured", "Value captured", "runs1"], ["ev_missed", "Value missed", "runs1"], ["net_runs", "Net runs", "signed1"]],
+    defs: ["Net runs: runs gained on won challenges minus the estimated cost of each lost one. Comparable in spirit to Baseball Savant's Runs Gained minus Runs Cost."]
+  },
+  catchers: {
+    label: "Catchers", data: DATA.catchers, sort: ["total_ev", -1],
+    cols: [["name", "Catcher", "text"], ["challenges", "Challenges", "int"], ["win_rate", "Win %", "pct"],
+           ["avg_ev", "Value per challenge", "runs3"], ["total_ev", "Total value", "runs1"]],
+    defs: ["Catchers with 30 or more challenges. Missed value is not shown for catchers because the data does not record which catcher was behind the plate on unchallenged pitches."]
+  },
+  batters: {
+    label: "Batters", data: DATA.batters, sort: ["net_value", -1],
+    cols: [["name", "Batter", "text"], ["challenges", "Challenges", "int"], ["win_rate", "Win %", "pct"],
+           ["ev_captured", "Value captured", "runs2"], ["ev_missed", "Value missed", "runs2"],
+           ["net_value", "Net decision value", "signed2"], ["discipline", "Discipline pctile", "int"]],
+    defs: ["Batters with 10 or more challenges. Missed value counts good challenges on their own called strikes that they let go. Discipline percentile comes from BB%, BB/K, and Z-Swing minus O-Swing (300+ PA only)."]
+  }
+};
+let board = "teams";
+const sortState = {};
+Object.keys(BOARDS).forEach(k => sortState[k] = BOARDS[k].sort.slice());
+
+makeSeg($("board-seg"), Object.keys(BOARDS).map(k => [k, BOARDS[k].label]), () => board, v => { board = v; });
+$("board-seg").querySelectorAll("button").forEach(b => b.addEventListener("click", renderBoard));
+$("board-search").addEventListener("input", renderBoard);
+
+function cellFmt(v, kind) {
+  if (v === null || v === undefined) return "n/a";
+  switch (kind) {
+    case "int": return Math.round(v).toLocaleString();
+    case "pct": return pct(v, 1);
+    case "runs1": return v.toFixed(1);
+    case "runs2": return v.toFixed(2);
+    case "runs3": return v.toFixed(3);
+    case "signed1": return (v > 0 ? "+" : "") + v.toFixed(1);
+    case "signed2": return (v > 0 ? "+" : "") + v.toFixed(2);
+    default: return String(v);
+  }
+}
+
+function renderBoard() {
+  $("board-seg")._sync();
+  const cfg = BOARDS[board];
+  const [key, dir] = sortState[board];
+  const q = $("board-search").value.trim().toLowerCase();
+  const rows = cfg.data.filter(r => !q || String(r.name).toLowerCase().includes(q))
+    .slice().sort((a, b) => {
+      const x = a[key], y = b[key];
+      if (x === null || x === undefined) return 1;
+      if (y === null || y === undefined) return -1;
+      return (typeof x === "string" ? x.localeCompare(y) : x - y) * dir;
+    });
+  const head = `<thead><tr><th aria-hidden="true"></th>` + cfg.cols.map(([k, label]) => {
+    const s = k === key ? (dir > 0 ? "ascending" : "descending") : "none";
+    return `<th tabindex="0" data-key="${k}" aria-sort="${s}">${label}</th>`;
+  }).join("") + `</tr></thead>`;
+  const body = `<tbody>` + (rows.length ? rows.map((r, i) => `<tr><td class="rank">${i + 1}</td>` + cfg.cols.map(([k, , kind]) => {
+    const v = r[k];
+    const cls = kind === "text" ? "" : `num${kind.startsWith("signed") && v !== null ? (v > 0 ? " pos" : v < 0 ? " neg" : "") : ""}`;
+    return `<td class="${cls}">${kind === "text" ? escapeHtml(v) : cellFmt(v, kind)}</td>`;
+  }).join("") + `</tr>`).join("") : `<tr><td colspan="${cfg.cols.length + 1}" style="text-align:left;color:var(--muted)">No names match that search.</td></tr>`) + `</tbody>`;
+  const t = $("board-table");
+  t.innerHTML = head + body;
+  t.querySelectorAll("th[data-key]").forEach(th => {
+    const go = () => {
+      const k = th.dataset.key;
+      const cur = sortState[board];
+      sortState[board] = cur[0] === k ? [k, -cur[1]] : [k, k === "name" ? 1 : -1];
+      renderBoard();
+    };
+    th.addEventListener("click", go);
+    th.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(); } });
+  });
+  $("board-defs").innerHTML = cfg.defs.map(d => `<p class="note">${d}</p>`).join("");
+}
+function escapeHtml(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+
+/* ---------- break-even grid ---------- */
+const be = { outs: 0, inning: 5, left: 2 };
+makeSeg($("be-outs"), [[0, "0"], [1, "1"], [2, "2"]], () => be.outs, v => be.outs = v);
+makeSeg($("be-left"), [[2, "2"], [1, "1"]], () => be.left, v => be.left = v);
+const beInning = $("be-inning");
+for (let i = 1; i <= 9; i++) {
+  const o = document.createElement("option"); o.value = i; o.textContent = i === 9 ? "9th or later" : ordinal(i);
+  beInning.appendChild(o);
+}
+beInning.addEventListener("change", () => { be.inning = Number(beInning.value); renderBreakEven(); });
+
+function renderBreakEven() {
+  $("be-outs")._sync(); $("be-left")._sync(); beInning.value = String(be.inning);
+  const cost = costOf(be.inning, be.left);
+  const surf = hexToRgb(css("--surface")), teal = hexToRgb(css("--teal")), rust = hexToRgb(css("--rust"));
+  const counts = [];
+  for (let ba = 0; ba <= 3; ba++) for (let s = 0; s <= 2; s++) counts.push([ba, s]);
+  let html = `<thead><tr><th>Count</th>` + BASE_ORDER.map(b => `<th>${BASE_NAMES[b]}</th>`).join("") + `</tr></thead><tbody>`;
+  counts.forEach(([ba, s]) => {
+    html += `<tr><td class="count">${ba}-${s}</td>`;
+    BASE_ORDER.forEach(b => {
+      const sw = runSwing(b, be.outs, ba, s);
+      if (sw < 0.01) {
+        // A ball and a strike are worth the same here (within noise), so there is nothing to gain
+        html += `<td style="color:var(--muted)" title="A ball and a strike are worth about the same in this spot">n/a</td>`;
+        return;
+      }
+      const v = breakEven(sw, cost);
+      // 10% or lower = full teal, 50% = neutral, 90% or higher = full rust
+      const t = Math.max(-1, Math.min(1, (v - 0.5) / 0.4));
+      const col = t < 0 ? mix(surf, teal, -t * 0.85) : mix(surf, rust, t * 0.7);
+      const ink = (t > 0.75) ? "#FFFFFF" : (t < -0.6 ? "#08221C" : "");
+      html += `<td style="background:rgb(${col.join(",")});${ink ? "color:" + ink : ""}" title="${oneIn(v)}. Runs at stake: ${sw.toFixed(3)}">${pct(v)}</td>`;
+    });
+    html += `</tr>`;
+  });
+  html += `</tbody>`;
+  $("be-table").innerHTML = html;
+}
+$("be-outs").querySelectorAll("button").forEach(b => b.addEventListener("click", renderBreakEven));
+$("be-left").querySelectorAll("button").forEach(b => b.addEventListener("click", renderBreakEven));
+
+/* ---------- tabs with shareable hash ---------- */
+const VIEWS = ["calculator", "leaderboards", "break-even"];
+function showView(v) {
+  if (!VIEWS.includes(v)) v = "calculator";
+  VIEWS.forEach(name => {
+    $(`panel-${name}`).hidden = name !== v;
+    $(`tab-${name}`).setAttribute("aria-selected", String(name === v));
+  });
+  if (v === "calculator") renderZoneOnly();
+}
+document.querySelectorAll("nav.tabs button").forEach(b => b.addEventListener("click", () => {
+  const v = b.dataset.view;
+  try { history.replaceState(null, "", "#" + v); } catch (e) { location.hash = v; }
+  showView(v);
+}));
+window.addEventListener("hashchange", () => showView(location.hash.slice(1)));
+
+/* ---------- theme changes and resizing ---------- */
+const redrawAll = () => { renderLegend(); render(); };
+try { window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", redrawAll); } catch (e) {}
+new MutationObserver(redrawAll).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+new ResizeObserver(() => drawZone()).observe(canvas);
+
+/* ---------- start ---------- */
+renderLegend();
+render();
+renderBoard();
+showView(location.hash.slice(1));
+</script>
